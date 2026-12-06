@@ -12,7 +12,9 @@ export type Persona =
   | 'teacher-mat'
   | 'teacher-tha'
   | 'teacher-soc'
+  | 'teacher-hpe'
   | 'teacher-occ'
+  | 'teacher-for'
   | 'auditor';
 
 /** เข้าสู่ระบบด้วยบัญชีสาธิต (มีเฉพาะเมื่อใช้ที่เก็บข้อมูล local) */

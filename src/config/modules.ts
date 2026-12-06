@@ -274,8 +274,8 @@ export const SUBSYSTEMS = [
     path: '/documents/approvals',
     icon: 'approval',
     phase: 2,
-    status: 'not_started',
-    released: false,
+    status: 'implemented',
+    released: true,
     note: '',
   },
   {
@@ -345,8 +345,8 @@ export const SUBSYSTEMS = [
     path: '/class-leave',
     icon: 'classLeave',
     phase: 3,
-    status: 'not_started',
-    released: false,
+    status: 'implemented',
+    released: true,
     note: '',
   },
   {
@@ -359,8 +359,8 @@ export const SUBSYSTEMS = [
     path: '/class-leave/approvals',
     icon: 'approval',
     phase: 3,
-    status: 'not_started',
-    released: false,
+    status: 'implemented',
+    released: true,
     note: '',
   },
   {
@@ -373,8 +373,8 @@ export const SUBSYSTEMS = [
     path: '/class-leave/notices',
     icon: 'classLeaveNotice',
     phase: 3,
-    status: 'not_started',
-    released: false,
+    status: 'implemented',
+    released: true,
     note: '',
   },
   {

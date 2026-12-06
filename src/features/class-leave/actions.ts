@@ -9,13 +9,12 @@ import { getAppUrl } from '@/lib/env';
 import { validation } from '@/lib/errors';
 import { RATE_LIMITS } from '@/lib/security/rate-limit';
 import { getDb } from '@/repositories/db';
-import { previewApprovalRoute, type DecisionResult, type RoutePreviewStep } from '@/services/approvals';
+import { previewApprovalRoute, type RoutePreviewStep } from '@/services/approvals';
 import {
   acknowledgeRequest,
   cancelRequest,
   classLeaveAdapter,
   createDraft,
-  decideClassLeave,
   getEditableRequest,
   previewImpact,
   reopenRequest,
@@ -129,34 +128,6 @@ export async function acknowledgeAction(id: string): Promise<ActionResult> {
     await acknowledgeRequest(getDb(), user, String(id));
     refresh(id);
   });
-}
-
-export async function decideClassLeaveAction(input: {
-  requestId: string;
-  decision: 'approve' | 'reject' | 'return';
-  comment?: string;
-  expectedVersion: number;
-}): Promise<ActionResult<Pick<DecisionResult, 'requestStatus' | 'subjectStatus' | 'finalApproval'>>> {
-  const user = await requireUserOrThrow().catch(() => null);
-  return runAction(
-    async () => {
-      const current = user ?? (await requireUserOrThrow());
-      if (!['approve', 'reject', 'return'].includes(input.decision)) throw validation();
-      const result = await decideClassLeave(getDb(), current, {
-        requestId: String(input.requestId),
-        decision: input.decision,
-        comment: input.comment ? String(input.comment).slice(0, 1000) : undefined,
-        expectedVersion: Number(input.expectedVersion),
-      });
-      refresh(result.subject.id);
-      return {
-        requestStatus: result.requestStatus,
-        subjectStatus: result.subjectStatus,
-        finalApproval: result.finalApproval,
-      };
-    },
-    user ? { rateLimit: { key: `${user.id}:approvals.decide`, rule: RATE_LIMITS.write } } : {},
-  );
 }
 
 /** ข้อมูลผลกระทบที่ส่งให้หน้าจอ — ตัดรหัสบัญชีผู้ใช้ของครูออก (หน้าจอใช้แค่ชื่อและจำนวนคาบ) */

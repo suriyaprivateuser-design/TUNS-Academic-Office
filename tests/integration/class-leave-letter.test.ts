@@ -1,0 +1,138 @@
+import { writeFileSync } from 'node:fs';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { renderClassLeaveLetter } from '@/lib/pdf/class-leave-letter';
+import { ApprovalRequests } from '@/schemas/database/document';
+import { EMPTY_CLASS_LEAVE_DRAFT, type ClassLeaveDraftInput } from '@/schemas/forms/class-leave';
+import { createDraft, decideClassLeave, submitRequest } from '@/services/class-leave';
+import { getLetterData } from '@/services/class-leave-letter';
+import { demoStudentId, demoUserId, seedDemoData } from '@/services/demo-seed';
+import { loadCurrentUser, type CurrentUser } from '@/services/identity';
+import { departmentId } from '@/services/reference-data';
+import { createTestContext } from '../helpers/context';
+
+const MONDAY = '2026-12-07';
+const TUESDAY = '2026-12-08';
+const CHAIN = ['head-sci', 'staff', 'academic-head', 'deputy', 'director'];
+const FIXED_DATE = new Date('2026-12-01T03:00:00Z');
+
+type Context = ReturnType<typeof createTestContext>;
+
+/** จำนวนหน้าของไฟล์ PDF (นับ object ชนิด Page ซึ่งไม่ถูกบีบอัด) */
+function pageCount(pdf: Uint8Array): number {
+  return (Buffer.from(pdf).toString('latin1').match(/\/Type \/Page\b(?!s)/g) ?? []).length;
+}
+
+describe('class leave letter', () => {
+  let ctx: Context;
+  let requestId: string;
+  const users: Record<string, CurrentUser> = {};
+  const as = (key: string) => {
+    const user = users[key];
+    if (!user) throw new Error(`unknown persona ${key}`);
+    return user;
+  };
+
+  const draft: ClassLeaveDraftInput = {
+    ...EMPTY_CLASS_LEAVE_DRAFT,
+    activityName: 'การแข่งขันตอบปัญหาวิทยาศาสตร์ ระดับเขตพื้นที่การศึกษา',
+    objective: 'ส่งเสริมทักษะกระบวนการทางวิทยาศาสตร์ของนักเรียน',
+    rationale: 'ได้รับหนังสือเชิญจากหน่วยงานจัดการแข่งขัน และเป็นกิจกรรมตามแผนปฏิบัติการของกลุ่มสาระการเรียนรู้',
+    location: 'หอประชุมโรงเรียน (สาธิต)',
+    departmentId: departmentId('SCI'),
+    studentIds: [
+      ...Array.from({ length: 15 }, (_, index) => demoStudentId(4, 1, index + 1)),
+      ...Array.from({ length: 15 }, (_, index) => demoStudentId(5, 2, index + 1)),
+      ...Array.from({ length: 15 }, (_, index) => demoStudentId(6, 1, index + 1)),
+    ],
+    days: [
+      { date: MONDAY, mode: 'periods', periodNos: [1, 2, 3], note: 'ออกเดินทาง 07.30 น.' },
+      { date: TUESDAY, mode: 'half_day_am', periodNos: [] },
+    ],
+    formStep: 5,
+  };
+
+  async function approveAll() {
+    const submitted = await submitRequest(ctx.db, as('teacher-sci'), requestId, 1);
+    for (const key of CHAIN) {
+      const approval = await ctx.db.repo(ApprovalRequests).byId(submitted.approvalRequestId);
+      if (!approval || approval.status !== 'pending') break;
+      await decideClassLeave(ctx.db, as(key), {
+        requestId: approval.id,
+        decision: 'approve',
+        comment: key === 'head-sci' ? 'เห็นควรอนุญาต' : undefined,
+        expectedVersion: approval.version,
+      });
+    }
+  }
+
+  beforeEach(async () => {
+    ctx = createTestContext();
+    await seedDemoData(ctx.db, { samples: false });
+    for (const key of [...CHAIN, 'teacher-sci', 'teacher-tha', 'teacher-soc']) {
+      const user = await loadCurrentUser(ctx.db, demoUserId(key));
+      if (!user) throw new Error(`persona ${key} was not seeded`);
+      users[key] = user;
+    }
+    requestId = (await createDraft(ctx.db, as('teacher-sci'), draft)).id;
+  });
+
+  it('describes a draft from its current content, marked as a draft', async () => {
+    const data = await getLetterData(ctx.db, as('teacher-sci'), requestId, FIXED_DATE);
+    expect(data).toMatchObject({
+      referenceNo: 'CL-2569-0001',
+      statusLabel: 'ฉบับร่าง',
+      watermark: 'ฉบับร่าง',
+      documentDate: '2026-12-01',
+      approvals: null,
+      startDate: MONDAY,
+      endDate: TUESDAY,
+    });
+    expect(data.students).toHaveLength(45);
+    // รหัสนักเรียนเป็นข้อความ ศูนย์นำหน้าต้องอยู่ครบ
+    expect(data.students[0]?.code).toMatch(/^0\d{4}$/);
+    expect(data.days.map((day) => day.modeLabel)).toEqual(['รายคาบ', 'ครึ่งวันเช้า']);
+    expect(data.days[0]).toMatchObject({ periods: '1, 2, 3', note: 'ออกเดินทาง 07.30 น.' });
+    expect(data.days[1]?.periods).not.toBe('–');
+    expect(data.impacts.length).toBeGreaterThan(0);
+  });
+
+  it('renders a multi-page PDF with embedded fonts', async () => {
+    const data = await getLetterData(ctx.db, as('teacher-sci'), requestId, FIXED_DATE);
+    const pdf = await renderClassLeaveLetter(data, { creationDate: FIXED_DATE });
+    const text = Buffer.from(pdf).toString('latin1');
+    expect(text.startsWith('%PDF-')).toBe(true);
+    expect(text.trimEnd().endsWith('%%EOF')).toBe(true);
+    expect(pageCount(pdf)).toBeGreaterThanOrEqual(3);
+    expect(text).toContain('/FontFile2');
+    expect(text).not.toContain('Helvetica');
+    if (process.env.PDF_OUT) writeFileSync(`${process.env.PDF_OUT}-draft.pdf`, pdf);
+  });
+
+  it('uses the submitted snapshot and the approval record once approved, without a watermark', async () => {
+    await approveAll();
+    const data = await getLetterData(ctx.db, as('director'), requestId, FIXED_DATE);
+    expect(data.statusLabel).toBe('อนุมัติ');
+    expect(data.watermark).toBeNull();
+    expect(data.students).toHaveLength(45);
+    expect(data.approvals?.map((entry) => entry.actionLabel)).toEqual([
+      'ส่งเสนอ',
+      'อนุมัติ/ผ่าน',
+      'อนุมัติ/ผ่าน',
+      'อนุมัติ/ผ่าน',
+      'อนุมัติ/ผ่าน',
+      'อนุมัติ/ผ่าน',
+    ]);
+    expect(data.approvals?.[1]).toMatchObject({ comment: 'เห็นควรอนุญาต' });
+    const pdf = await renderClassLeaveLetter(data, { creationDate: FIXED_DATE });
+    expect(pageCount(pdf)).toBeGreaterThanOrEqual(3);
+    if (process.env.PDF_OUT) writeFileSync(`${process.env.PDF_OUT}-approved.pdf`, pdf);
+  });
+
+  it('is refused to unrelated staff and to teachers who were only notified', async () => {
+    await expect(getLetterData(ctx.db, as('teacher-tha'), requestId)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await approveAll();
+    // ครูผู้สอนที่ได้รับแจ้งเห็นเฉพาะส่วนของตนในหน้าจอ ไม่ได้หนังสือฉบับเต็มที่มีรายชื่อนักเรียนทั้งหมด
+    await expect(getLetterData(ctx.db, as('teacher-soc'), requestId)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(getLetterData(ctx.db, as('head-sci'), requestId)).resolves.toMatchObject({ watermark: null });
+  });
+});

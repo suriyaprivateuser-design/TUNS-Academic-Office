@@ -23,6 +23,8 @@ export const RATE_LIMITS = {
   write: { limit: 60, windowMs: 60_000 },
   upload: { limit: 40, windowMs: 60_000 },
   search: { limit: 120, windowMs: 60_000 },
+  /** การสร้างเอกสาร/ส่งออกข้อมูล (ใช้ CPU มากกว่าการอ่านทั่วไป) */
+  export: { limit: 30, windowMs: 60_000 },
   /** งานที่เรียกบริการภายนอก เช่น ตรวจลิงก์ */
   external: { limit: 20, windowMs: 60_000 },
 } as const satisfies Record<string, RateLimitRule>;

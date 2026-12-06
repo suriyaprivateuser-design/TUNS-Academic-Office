@@ -223,6 +223,8 @@ export function ClassLeaveForm({
     setFlushRequested(true);
     setStep(next);
     if (next === 5) setShowErrors(true);
+    // จำขั้นปัจจุบันไว้ใน URL: โหลดหน้าใหม่แล้วกลับมาที่ขั้นเดิม (ฉบับร่างใหม่ยังไม่มี URL ของตัวเอง)
+    if (saved) window.history.replaceState(null, '', `${window.location.pathname}?step=${next}`);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 

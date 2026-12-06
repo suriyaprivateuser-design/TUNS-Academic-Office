@@ -22,6 +22,10 @@ const nextConfig: NextConfig = {
   poweredByHeader: false,
   // pdfkit อ่านไฟล์ข้อมูลฟอนต์จาก node_modules ด้วย fs จึงต้องไม่ถูก bundle
   serverExternalPackages: ['pdfkit'],
+  // ฟอนต์ของตัวสร้าง PDF อ่านด้วย fs ตอนทำงาน จึงต้องระบุให้รวมไปกับฟังก์ชันของ route นี้
+  outputFileTracingIncludes: {
+    '/api/class-leave/[id]/pdf': ['./assets/fonts/*'],
+  },
   images: {
     remotePatterns: [
       // รูปโปรไฟล์จากบัญชี Google ของผู้ใช้
