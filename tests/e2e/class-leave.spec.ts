@@ -3,7 +3,6 @@ import { expectNoHorizontalOverflow, loginAs, uniqueName, type Persona } from '.
 
 // วันจันทร์และวันอังคารในอนาคต (ตารางเรียนสาธิตเป็นรายสัปดาห์ จึงไม่ขึ้นกับวันที่รันการทดสอบ)
 const MONDAY = '2027-01-11';
-const TUESDAY = '2027-01-12';
 const CHAIN: Persona[] = ['head-sci', 'staff', 'academic-head', 'deputy', 'director'];
 const PDF = Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n%%EOF\n');
 
