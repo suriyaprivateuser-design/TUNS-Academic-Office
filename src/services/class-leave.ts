@@ -11,7 +11,7 @@ import 'server-only';
 import { activityTypeLabel, type DocumentStatus } from '@/config/reference';
 import { conflict, forbidden, notFound, validation } from '@/lib/errors';
 import { formatThaiDateRange, toSchoolDate } from '@/lib/utils/thai-date';
-import type { Db, UnitOfWork } from '@/repositories/db';
+import type { Db } from '@/repositories/db';
 import {
   ClassLeaveAcknowledgements,
   ClassLeaveImpacts,
@@ -216,10 +216,11 @@ async function loadStudentDirectory(db: Db, academicYearId: string): Promise<Stu
   };
 }
 
+/** ค้นรายชื่อนักเรียนได้เฉพาะผู้ที่จัดทำหรือแก้ไขคำร้องได้ — สิทธิ์ “ดู” คำร้องไม่พอสำหรับการค้นทั้งโรงเรียน */
 function assertCanPickStudents(user: CurrentUser): void {
   if (
     !user.permissions.can('classLeave.requests', 'create') &&
-    !user.permissions.can('classLeave.requests', 'view')
+    !user.permissions.can('classLeave.requests', 'edit')
   ) {
     throw forbidden();
   }
@@ -641,35 +642,14 @@ export async function submitRequest(
     departmentId: row.department_id,
     unitId: row.unit_id,
   };
-  // applyStatus ของ adapter จะแก้แถวคำร้องเดียวกัน จึงรวมเข้ากับคำสั่ง update ด้านบน
-  const submitted = await submitForApproval(db, uow, mergingAdapter(uow, id), subject);
+  // applyStatus ของ adapter แก้แถวคำร้องเดียวกัน — UnitOfWork รวมเข้ากับคำสั่ง update ด้านบนให้เอง
+  const submitted = await submitForApproval(db, uow, classLeaveAdapter, subject);
   await uow.commit();
   return {
     status: submitted.status,
     approvalRequestId: submitted.requestId,
     waitingAt: submitted.waitingAt,
     requestVersion,
-  };
-}
-
-/**
- * Write Gateway อนุญาตให้หนึ่งคำสั่งแก้แถวเดียวกันได้ครั้งเดียว
- * adapter นี้จึงรวมการเปลี่ยนสถานะเข้ากับคำสั่ง update ของคำร้องที่อยู่ใน UnitOfWork แล้ว
- */
-function mergingAdapter(uow: UnitOfWork, requestId: string): SubjectAdapter {
-  return {
-    ...classLeaveAdapter,
-    async applyStatus(_db, _uow, _subject, status, context) {
-      const pending = (uow as unknown as { mutations: { op: string; table: string; id?: string; set?: Record<string, string> }[] })
-        .mutations;
-      const update = pending.find(
-        (m) => m.op === 'update' && m.table === ClassLeaveRequests.key && m.id === requestId,
-      );
-      if (!update?.set) throw new Error('class leave update is missing from the unit of work');
-      update.set.status = status;
-      update.set.approval_request_id = context.requestId;
-      if (status === 'approved') update.set.approved_at = uow.now;
-    },
   };
 }
 
@@ -953,10 +933,28 @@ async function accessOf(db: Db, user: CurrentUser, row: ClassLeaveRow): Promise<
   return 'none';
 }
 
-/** ใช้โดย endpoint ของไฟล์: ผู้ใช้เห็นคำร้องนี้ได้หรือไม่ */
+/** ผู้ใช้เห็นคำร้องนี้ได้หรือไม่ (รวมผู้รับแจ้งที่เห็นเฉพาะส่วนของตน) */
 export async function canViewRequest(db: Db, user: CurrentUser, requestId: string): Promise<boolean> {
   const row = await db.repo(ClassLeaveRequests).byId(requestId);
   return row ? (await accessOf(db, user, row)) !== 'none' : false;
+}
+
+/**
+ * ใช้โดย endpoint ของไฟล์: ไฟล์แนบและหนังสือฉบับเต็มมีรายชื่อนักเรียนทั้งหมด
+ * จึงเปิดให้เฉพาะผู้ที่เห็นคำร้องแบบเต็ม — ผู้รับแจ้ง (ครูผู้สอน/ครูที่ปรึกษา) ดูเฉพาะส่วนของตนในหน้าจอ
+ */
+export async function canViewRequestFiles(db: Db, user: CurrentUser, requestId: string): Promise<boolean> {
+  const row = await db.repo(ClassLeaveRequests).byId(requestId);
+  return row ? (await accessOf(db, user, row)) === 'full' : false;
+}
+
+/** คำร้องที่ผู้ใช้แก้ไขได้ในขณะนี้ (ฉบับร่างหรือถูกส่งกลับ) — ใช้กับการแนบไฟล์ */
+export async function getEditableRequest(db: Db, user: CurrentUser, id: string): Promise<ClassLeaveRow> {
+  const row = await loadOwned(db, user, id, 'edit');
+  if (!EDITABLE.includes(row.status)) {
+    throw conflict('คำร้องนี้ส่งแล้ว จึงเพิ่มหรือนำเอกสารประกอบออกไม่ได้');
+  }
+  return row;
 }
 
 export async function getRequestDetail(db: Db, user: CurrentUser, id: string): Promise<ClassLeaveDetail> {

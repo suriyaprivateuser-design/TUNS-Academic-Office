@@ -16,11 +16,13 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import {
+  APP_PROPERTY,
   FOLDER_MIME_TYPE,
   type DriveAdapter,
   type DriveDownload,
   type DriveHealth,
   type DriveItem,
+  type LocalUploadReceiver,
   type UploadSession,
 } from './types';
 
@@ -35,7 +37,7 @@ interface PendingUpload {
   appProperties: Record<string, string>;
 }
 
-export class LocalDriveAdapter implements DriveAdapter {
+export class LocalDriveAdapter implements DriveAdapter, LocalUploadReceiver {
   readonly kind = 'local' as const;
   readonly rootFolderId = LOCAL_ROOT_ID;
   private readonly items = new Map<string, DriveItem>();
@@ -190,6 +192,12 @@ export class LocalDriveAdapter implements DriveAdapter {
       appProperties: input.appProperties,
     });
     return { uploadUrl: `/api/files/upload-sessions/${sessionId}`, target: 'app' };
+  }
+
+  /** ข้อมูลของ upload session ที่ยังไม่ถูกใช้ — route ใช้ตรวจเจ้าของและขนาดก่อนรับเนื้อไฟล์ */
+  peekSession(sessionId: string): { size: number; fileId: string | null } | null {
+    const meta = this.pending.get(sessionId);
+    return meta ? { size: meta.size, fileId: meta.appProperties[APP_PROPERTY.fileId] ?? null } : null;
   }
 
   /** รับเนื้อไฟล์ของ upload session (เรียกจาก route ของระบบใน Development เท่านั้น) */

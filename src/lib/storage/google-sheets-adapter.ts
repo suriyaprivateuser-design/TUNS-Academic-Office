@@ -10,8 +10,8 @@
  * สถานะ: ยังไม่ได้ทดสอบกับ Google Workspace จริง (ทดสอบระดับ request ด้วย fetch จำลอง)
  */
 import 'server-only';
-import { AppError } from '@/lib/errors';
-import { GoogleApiError } from '@/lib/google/client';
+import { AppError, isAppError } from '@/lib/errors';
+import { isGoogleApiError } from '@/lib/google/client';
 import type { GoogleSheetsService } from '@/lib/google/sheets';
 import { ALL_DATABASES, type DatabaseKey } from '@/schemas/database';
 import type { AppsScriptGatewayClient, SchemaSpec } from './apps-script-client';
@@ -52,8 +52,8 @@ export function buildSchemaSpec(): SchemaSpec {
 }
 
 function toIntegrationError(error: unknown): AppError {
-  if (error instanceof AppError) return error;
-  if (error instanceof GoogleApiError) {
+  if (isAppError(error)) return error;
+  if (isGoogleApiError(error)) {
     const message =
       error.status === 429 || error.reason.includes('RateLimit')
         ? 'Google Sheets มีการใช้งานหนาแน่น กรุณารอสักครู่แล้วลองใหม่'

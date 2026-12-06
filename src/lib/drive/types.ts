@@ -94,3 +94,25 @@ export interface DriveAdapter {
   /** ตรวจการเข้าถึงจริง ห้ามคืน ok โดยไม่ได้ตรวจ */
   health(): Promise<DriveHealth>;
 }
+
+/**
+ * ความสามารถเพิ่มเติมของที่เก็บไฟล์ local: รับเนื้อไฟล์ของ upload session ผ่าน route ของระบบ
+ * (Google Drive ไม่มีส่วนนี้ — browser ส่งไฟล์ตรงไปยัง resumable session ของ Google)
+ */
+export interface LocalUploadReceiver {
+  peekSession(sessionId: string): { size: number; fileId: string | null } | null;
+  receiveSessionUpload(sessionId: string, data: Uint8Array): Promise<DriveItem>;
+}
+
+/**
+ * ตรวจจากรูปร่างของ object ไม่ใช้ instanceof: ใน Next.js แต่ละ bundle มีสำเนาของ class แยกกัน
+ * ขณะที่ adapter ตัวจริงถูกแชร์ผ่าน globalThis — instanceof ข้าม bundle จึงให้ผลผิด
+ */
+export function isLocalUploadReceiver(drive: DriveAdapter): drive is DriveAdapter & LocalUploadReceiver {
+  const candidate = drive as Partial<LocalUploadReceiver>;
+  return (
+    drive.kind === 'local' &&
+    typeof candidate.peekSession === 'function' &&
+    typeof candidate.receiveSessionUpload === 'function'
+  );
+}

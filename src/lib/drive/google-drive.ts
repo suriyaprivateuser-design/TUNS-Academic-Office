@@ -8,7 +8,7 @@
  * สถานะ: ยังไม่ได้ทดสอบกับ Google Drive จริง (ทดสอบระดับ request ด้วย fetch จำลอง)
  */
 import 'server-only';
-import { GoogleApiError, type GoogleApiClient } from '@/lib/google/client';
+import { GoogleApiError, isGoogleApiError, type GoogleApiClient } from '@/lib/google/client';
 import {
   FOLDER_MIME_TYPE,
   type DriveAdapter,
@@ -108,7 +108,7 @@ export class GoogleDriveAdapter implements DriveAdapter {
       });
       return toItem(file);
     } catch (error) {
-      if (error instanceof GoogleApiError && error.status === 404) return null;
+      if (isGoogleApiError(error) && error.status === 404) return null;
       throw error;
     }
   }
@@ -234,7 +234,7 @@ export class GoogleDriveAdapter implements DriveAdapter {
       };
     } catch (error) {
       const reason =
-        error instanceof GoogleApiError ? `${error.status} ${error.reason}` : 'เชื่อมต่อไม่ได้';
+        isGoogleApiError(error) ? `${error.status} ${error.reason}` : 'เชื่อมต่อไม่ได้';
       return { ok: false, message: `เข้าถึง Root Folder ของ Google Drive ไม่ได้ (${reason})` };
     }
   }

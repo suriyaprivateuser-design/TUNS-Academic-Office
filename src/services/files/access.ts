@@ -7,7 +7,7 @@
 import 'server-only';
 import { isModuleCode } from '@/config/reference';
 import type { Db } from '@/repositories/db';
-import { canViewRequest } from '../class-leave';
+import { canViewRequestFiles } from '../class-leave';
 import type { CurrentUser } from '../identity';
 import { MODULE_RESOURCE, type FileRow } from './routing';
 
@@ -33,7 +33,7 @@ export async function canReadFile(db: Db, user: CurrentUser, file: FileRow): Pro
     case 'record':
       // สิทธิ์ตาม record ต้นทาง: ผู้ที่เห็น record ได้จึงเห็นไฟล์แนบของ record นั้น
       if (file.module_code === 'CL' && file.record_id) {
-        return canViewRequest(db, user, file.record_id);
+        return canViewRequestFiles(db, user, file.record_id);
       }
       return false;
     case 'restricted':

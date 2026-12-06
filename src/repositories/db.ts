@@ -13,6 +13,7 @@ import type {
   CommitSuccess,
   Mutation,
   SequenceRequest,
+  UpdateMutation,
   WriteOperation,
 } from '@/lib/storage/gateway-core';
 import { getStorage } from '@/lib/storage';
@@ -67,9 +68,41 @@ export class UnitOfWork {
   add(...items: (Mutation | { mutation: Mutation } | null | undefined)[]): this {
     for (const item of items) {
       if (!item) continue;
-      this.mutations.push('mutation' in item ? item.mutation : item);
+      this.push('mutation' in item ? item.mutation : item);
     }
     return this;
+  }
+
+  /**
+   * Write Gateway ให้หนึ่งคำสั่งแก้แถวเดียวกันได้ครั้งเดียว
+   * การแก้แถวเดิมซ้ำภายในคำสั่งเดียวกัน (เช่น Service บันทึกข้อมูล แล้ว Approval Engine เปลี่ยนสถานะ)
+   * จึงถูกรวมเป็นคำสั่ง update เดียว: ค่าที่เพิ่มทีหลังทับค่าก่อนหน้า และ expectedVersion ต้องไม่ขัดกัน
+   */
+  private push(mutation: Mutation): void {
+    if (mutation.op === 'update') {
+      const existing = this.mutations.find(
+        (pending): pending is UpdateMutation =>
+          pending.op === 'update' && pending.table === mutation.table && pending.id === mutation.id,
+      );
+      if (existing) {
+        if (
+          existing.expectedVersion !== undefined &&
+          mutation.expectedVersion !== undefined &&
+          existing.expectedVersion !== mutation.expectedVersion
+        ) {
+          throw new Error(`conflicting expectedVersion for ${mutation.table}:${mutation.id} in one unit of work`);
+        }
+        Object.assign(existing.set, mutation.set);
+        existing.expectedVersion ??= mutation.expectedVersion;
+        if (mutation.uniqueBy?.length) {
+          const groups = new Map((existing.uniqueBy ?? []).map((group) => [group.join('|'), group]));
+          for (const group of mutation.uniqueBy) groups.set(group.join('|'), group);
+          existing.uniqueBy = Array.from(groups.values());
+        }
+        return;
+      }
+    }
+    this.mutations.push(mutation);
   }
 
   /**

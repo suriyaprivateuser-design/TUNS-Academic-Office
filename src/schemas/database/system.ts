@@ -101,7 +101,7 @@ export const FileRegistry = defineTable(
     ),
     status: req.enum(
       ['active', 'superseded', 'archived', 'void'],
-      'สถานะของรายการไฟล์: ใช้งาน / ถูกแทนด้วยเวอร์ชันใหม่ / จัดเก็บถาวร / โมฆะ (อัปโหลดไม่สำเร็จ)',
+      'สถานะของรายการไฟล์: ใช้งาน / ถูกแทนด้วยเวอร์ชันใหม่ / จัดเก็บถาวร / โมฆะ (อัปโหลดไม่สำเร็จ หรือถูกนำออกจาก record)',
     ),
     upload_status: req.enum(
       ['pending', 'verified', 'pending_reconciliation', 'failed'],

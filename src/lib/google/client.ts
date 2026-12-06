@@ -17,7 +17,12 @@ export const GOOGLE_SCOPES = [
   'https://www.googleapis.com/auth/calendar',
 ] as const;
 
+/** ดูเหตุผลของการใช้เครื่องหมายแทน instanceof ที่ src/lib/errors.ts */
+const GOOGLE_API_ERROR_BRAND = Symbol.for('tuns.GoogleApiError');
+
 export class GoogleApiError extends Error {
+  readonly [GOOGLE_API_ERROR_BRAND] = true;
+
   constructor(
     readonly status: number,
     /** reason จาก Google เช่น rateLimitExceeded, notFound, storageQuotaExceeded */
@@ -28,6 +33,14 @@ export class GoogleApiError extends Error {
     super(message);
     this.name = 'GoogleApiError';
   }
+}
+
+export function isGoogleApiError(error: unknown): error is GoogleApiError {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { [GOOGLE_API_ERROR_BRAND]?: unknown })[GOOGLE_API_ERROR_BRAND] === true
+  );
 }
 
 export interface AccessTokenProvider {
@@ -113,7 +126,7 @@ async function toError(response: Response): Promise<GoogleApiError> {
 }
 
 export function isRetryableGoogleError(error: unknown): boolean | { retryAfterMs: number } {
-  if (error instanceof GoogleApiError) {
+  if (isGoogleApiError(error)) {
     const retryable =
       RETRYABLE_STATUS.has(error.status) ||
       (error.status === 403 && RETRYABLE_REASONS.has(error.reason));

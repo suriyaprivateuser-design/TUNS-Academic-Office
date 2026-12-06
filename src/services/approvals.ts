@@ -172,6 +172,83 @@ async function findWorkflow(db: Db, subjectType: string) {
   return { workflow, steps };
 }
 
+/**
+ * วางแผนขั้นตอนของคำขอจาก Workflow ณ ขณะนี้: ใครพิจารณาแต่ละขั้น ขั้นใดถูกข้าม และขั้นใดทำให้ส่งไม่ได้
+ * ใช้ทั้งตอนส่งจริงและตอนแสดง “เส้นทางการพิจารณา” ก่อนส่ง จึงให้ผลตรงกันเสมอ
+ */
+function planSteps(
+  steps: readonly RowOf<typeof ApprovalSteps>[],
+  directory: Directory,
+  subject: Pick<ApprovalSubject, 'requesterId' | 'departmentId'>,
+): { snapshot: ApprovalStepSnapshot[]; blockedBy: string | null } {
+  let blockedBy: string | null = null;
+  const snapshot = steps.map((step): ApprovalStepSnapshot => {
+    const base: ApprovalStepSnapshot = {
+      order: step.step_order,
+      name: step.name,
+      kind: step.step_kind,
+      approverType: step.approver_type,
+      approverRef: step.approver_ref,
+      approverIds: [],
+      state: 'waiting',
+    };
+    const all = resolveApprovers(directory, base, subject);
+    const approvers = all.filter((id) => step.allow_self || id !== subject.requesterId);
+    if (approvers.length > 0) return { ...base, approverIds: approvers };
+    if (step.on_missing === 'block') blockedBy ??= step.name;
+    return {
+      ...base,
+      state: 'skipped',
+      skippedReason: all.includes(subject.requesterId)
+        ? 'ผู้เสนอเป็นผู้พิจารณาในขั้นตอนนี้'
+        : 'ไม่มีผู้พิจารณาในขั้นตอนนี้',
+    };
+  });
+  return { snapshot, blockedBy };
+}
+
+export interface RoutePreviewStep {
+  order: number;
+  name: string;
+  kind: ApprovalStepSnapshot['kind'];
+  approverNames: string[];
+  /** consider = จะมีผู้พิจารณา, skipped = ถูกข้าม, blocked = ไม่มีผู้พิจารณาและข้ามไม่ได้ (ส่งไม่ได้) */
+  state: 'consider' | 'skipped' | 'blocked';
+  note: string | null;
+}
+
+/** เส้นทางการพิจารณาที่เอกสารจะผ่านถ้าส่งตอนนี้ (อ่านอย่างเดียว) — null เมื่อยังไม่ได้ตั้งค่า Workflow */
+export async function previewApprovalRoute(
+  db: Db,
+  subjectType: string,
+  subject: Pick<ApprovalSubject, 'requesterId' | 'departmentId'>,
+): Promise<{ workflowName: string; steps: RoutePreviewStep[] } | null> {
+  const workflows = await db
+    .repo(ApprovalWorkflows)
+    .filter((row) => row.subject_type === subjectType && row.is_active);
+  const workflow = workflows.find((row) => row.is_default) ?? workflows[0];
+  if (!workflow) return null;
+  const [steps, directory, users] = await Promise.all([
+    db.repo(ApprovalSteps).filter((row) => row.workflow_id === workflow.id && row.is_active),
+    loadDirectory(db),
+    db.repo(Users).all(),
+  ]);
+  const ordered = [...steps].sort((a, b) => a.step_order - b.step_order);
+  const nameById = new Map(users.map((user) => [user.id, user.display_name]));
+  const blocking = new Set(ordered.filter((step) => step.on_missing === 'block').map((step) => step.step_order));
+  return {
+    workflowName: workflow.name,
+    steps: planSteps(ordered, directory, subject).snapshot.map((step) => ({
+      order: step.order,
+      name: step.name,
+      kind: step.kind,
+      approverNames: step.approverIds.map((id) => nameById.get(id) ?? 'ไม่ทราบชื่อ'),
+      state: step.state !== 'skipped' ? 'consider' : blocking.has(step.order) ? 'blocked' : 'skipped',
+      note: step.skippedReason ?? null,
+    })),
+  };
+}
+
 export interface SubmitResult {
   requestId: string;
   status: DocumentStatus;
@@ -199,32 +276,12 @@ export async function submitForApproval(
   );
   if (active) throw conflict('เอกสารนี้อยู่ระหว่างการพิจารณาอยู่แล้ว');
 
-  const snapshot: ApprovalStepSnapshot[] = steps.map((step) => {
-    const base: ApprovalStepSnapshot = {
-      order: step.step_order,
-      name: step.name,
-      kind: step.step_kind,
-      approverType: step.approver_type,
-      approverRef: step.approver_ref,
-      approverIds: [],
-      state: 'waiting',
-    };
-    const approvers = resolveApprovers(directory, base, subject).filter(
-      (id) => step.allow_self || id !== subject.requesterId,
+  const { snapshot, blockedBy } = planSteps(steps, directory, subject);
+  if (blockedBy) {
+    throw validation(
+      `ขั้นตอน “${blockedBy}” ยังไม่มีผู้พิจารณา จึงส่งเอกสารไม่ได้ กรุณาติดต่อเจ้าหน้าที่สำนักงานวิชาการ`,
     );
-    if (approvers.length > 0) return { ...base, approverIds: approvers };
-    if (step.on_missing === 'block') {
-      throw validation(
-        `ขั้นตอน “${step.name}” ยังไม่มีผู้พิจารณา จึงส่งเอกสารไม่ได้ กรุณาติดต่อเจ้าหน้าที่สำนักงานวิชาการ`,
-      );
-    }
-    const selfOnly = resolveApprovers(directory, base, subject).includes(subject.requesterId);
-    return {
-      ...base,
-      state: 'skipped',
-      skippedReason: selfOnly ? 'ผู้เสนอเป็นผู้พิจารณาในขั้นตอนนี้' : 'ไม่มีผู้พิจารณาในขั้นตอนนี้',
-    };
-  });
+  }
 
   const first = snapshot.find((step) => step.state === 'waiting');
   if (first) first.state = 'current';

@@ -6,6 +6,9 @@ import { CLASS_LEAVE_ACTIVITY_TYPE_IDS } from '@/config/reference';
 
 export const MAX_STUDENTS_PER_REQUEST = 800;
 export const MAX_DAYS_PER_REQUEST = 31;
+export const MAX_ATTACHMENTS_PER_REQUEST = 10;
+/** ชนิดไฟล์ของเอกสารประกอบ (ตรวจซ้ำที่ Server จากเนื้อไฟล์จริง ไม่เชื่อนามสกุลอย่างเดียว) */
+export const ATTACHMENT_EXTENSIONS = ['pdf', 'docx', 'xlsx', 'jpg', 'jpeg', 'png'] as const;
 
 const text = (max: number) => z.string().trim().max(max, `ยาวเกิน ${max} ตัวอักษร`);
 

@@ -40,7 +40,15 @@ export interface AppErrorOptions {
   details?: Record<string, unknown>;
 }
 
+/**
+ * เครื่องหมายประจำชนิดของ AppError (ลงทะเบียนใน global symbol registry)
+ * ใน Next.js แต่ละ route/bundle มีสำเนาของ class แยกกัน ขณะที่ adapter ของฐานข้อมูลและ Drive ถูกแชร์ทั้ง process
+ * ข้อผิดพลาดที่ adapter โยนจึงอาจมาจากสำเนาอื่นของ class — `instanceof` ให้ผลผิดในกรณีนั้น
+ */
+const APP_ERROR_BRAND = Symbol.for('tuns.AppError');
+
 export class AppError extends Error {
+  readonly [APP_ERROR_BRAND] = true;
   readonly code: AppErrorCode;
   readonly status: number;
   readonly fieldErrors?: Record<string, string>;
@@ -57,7 +65,11 @@ export class AppError extends Error {
 }
 
 export function isAppError(error: unknown): error is AppError {
-  return error instanceof AppError;
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { [APP_ERROR_BRAND]?: unknown })[APP_ERROR_BRAND] === true
+  );
 }
 
 export const unauthenticated = (message?: string) => new AppError('UNAUTHENTICATED', message);

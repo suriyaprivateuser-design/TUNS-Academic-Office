@@ -404,6 +404,29 @@ export class FileRoutingService {
   }
 
   /**
+   * นำไฟล์ที่จัดเก็บแล้วออกจาก record (ผู้เรียกตรวจสิทธิ์ต่อ record แล้ว)
+   * แถวถูกทำเป็นโมฆะและหายจากทุกรายการ แต่ไฟล์ใน Drive ไม่ถูกลบ — ระบบไม่ลบไฟล์โดยอัตโนมัติ (ข้อ 40)
+   */
+  async detach(actorId: string, fileId: string): Promise<void> {
+    const row = await this.repo().byId(fileId);
+    if (!row || row.status === 'void') return;
+    if (row.is_locked) {
+      throw validation('ไฟล์นี้เป็นส่วนหนึ่งของเอกสารที่อนุมัติแล้ว จึงนำออกไม่ได้');
+    }
+    const uow = this.db.unitOfWork({ action: 'files.detach', actorId });
+    uow.add(this.repo().update(fileId, { status: 'void', is_current: false }, row.version));
+    uow.audit({
+      action: 'files.detach',
+      category: 'file',
+      entityType: 'file',
+      entityId: fileId,
+      summary: `นำไฟล์ ${row.stored_filename} ออกจากรายการ (ไฟล์ใน Drive ยังอยู่)`,
+      metadata: { moduleCode: row.module_code, recordId: row.record_id },
+    });
+    await uow.commit();
+  }
+
+  /**
    * Reconciliation: ตรวจแถวที่ค้าง (pending / pending_reconciliation) กับ Drive
    *   - พบไฟล์และถูกต้อง → ยืนยันให้ (ไม่ต้องอัปโหลดใหม่ ไม่เกิดไฟล์ซ้ำ)
    *   - ไม่พบไฟล์และค้างนานเกินกำหนด → ปิดเป็น failed

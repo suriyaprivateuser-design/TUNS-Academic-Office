@@ -1,7 +1,7 @@
-import { NextResponse, type NextRequest } from 'next/server';
+import type { NextRequest } from 'next/server';
 import { getCurrentUser } from '@/lib/auth/session';
 import { getDrive } from '@/lib/drive';
-import { toPublicError } from '@/lib/errors';
+import { errorCodeResponse, errorResponse, jsonResponse } from '@/lib/http';
 import { RATE_LIMITS, checkRateLimit } from '@/lib/security/rate-limit';
 import { getDb } from '@/repositories/db';
 import { globalSearch } from '@/services/search';
@@ -11,16 +11,12 @@ export const dynamic = 'force-dynamic';
 /** Global Search — ผลลัพธ์ถูกกรองตามสิทธิ์ของผู้ใช้ที่ฝั่ง Server ก่อนส่งกลับ */
 export async function GET(request: NextRequest) {
   const user = await getCurrentUser();
-  if (!user) return NextResponse.json({ error: 'UNAUTHENTICATED' }, { status: 401 });
-  if (!checkRateLimit(`${user.id}:search`, RATE_LIMITS.search)) {
-    return NextResponse.json({ error: 'RATE_LIMITED' }, { status: 429 });
-  }
+  if (!user) return errorCodeResponse('UNAUTHENTICATED');
+  if (!checkRateLimit(`${user.id}:search`, RATE_LIMITS.search)) return errorCodeResponse('RATE_LIMITED');
   try {
     const query = request.nextUrl.searchParams.get('q') ?? '';
-    const groups = await globalSearch(getDb(), getDrive(), user, query);
-    return NextResponse.json({ groups }, { headers: { 'cache-control': 'private, no-store' } });
+    return jsonResponse({ groups: await globalSearch(getDb(), getDrive(), user, query) });
   } catch (error) {
-    const publicError = toPublicError(error);
-    return NextResponse.json({ error: publicError.code, message: publicError.message }, { status: 500 });
+    return errorResponse(error);
   }
 }
