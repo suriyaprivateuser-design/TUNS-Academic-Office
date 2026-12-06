@@ -11,22 +11,21 @@
  * เอกสารที่ยังไม่อนุมัติมีลายน้ำบอกสถานะทุกหน้า
  */
 import 'server-only';
+import { formatThaiDate, formatThaiDateFull, thaiDateParts } from '@/lib/utils/thai-date';
+import { PdfBuilder } from './builder';
 import {
-  formatThaiDate,
-  formatThaiDateFull,
-  formatThaiDateTime,
-  thaiDateParts,
-} from '@/lib/utils/thai-date';
-import { PdfBuilder, type Inline } from './builder';
+  MUTED,
+  approvalRecord,
+  dateFields,
+  decisionNote,
+  nowrap,
+  thaiClock,
+  type PdfApprovalEntry,
+  type PdfSigner,
+} from './form-parts';
 
 /** ผลการพิจารณาของผู้ลงนามหนึ่งช่องในแบบฟอร์ม (ที่มา: services/form-signers) */
-export interface LetterSigner {
-  name: string | null;
-  decision: 'approved' | 'rejected' | 'returned' | null;
-  decidedAt: string | null;
-  actingName: string | null;
-  comment: string | null;
-}
+export type LetterSigner = PdfSigner;
 
 export interface ClassLeaveLetterData {
   schoolName: string;
@@ -67,42 +66,8 @@ export interface ClassLeaveLetterData {
   /** true = ตัวอย่างของฉบับที่ผู้จัดทำกำลังแก้ไข (ยังไม่ใช่เอกสารที่ส่งแล้ว) */
   isDraftPreview: boolean;
   /** null = ยังไม่ได้ส่งเสนออนุมัติ */
-  approvals:
-    | { stepName: string; actorName: string; actionLabel: string; at: string; comment: string | null }[]
-    | null;
+  approvals: PdfApprovalEntry[] | null;
   signers: { deputy: LetterSigner; director: LetterSigner };
-}
-
-const MUTED = '#5C4A3D';
-
-/** ช่องว่างไม่ตัดคำ: วันที่และเวลาในตารางต้องไม่ถูกตัดกลาง */
-const nowrap = (text: string) => text.replace(/ /g, ' ');
-
-function dateFields(date: string | null): Inline[] {
-  const parts = thaiDateParts(date);
-  return [
-    'วัน',
-    { value: parts?.weekday, min: 46 },
-    'ที่',
-    { value: parts?.day, min: 24 },
-    'เดือน',
-    { value: parts?.month, min: 62 },
-    'พ.ศ.',
-    { value: parts?.year, min: 34 },
-  ];
-}
-
-/** บันทึกผลการพิจารณาใต้ช่องลงชื่อ — บอกชัดว่าเป็นข้อมูลจากระบบ */
-function decisionNote(pdf: PdfBuilder, signer: LetterSigner): void {
-  if (!signer.decidedAt) return;
-  const result =
-    signer.decision === 'approved' ? 'ผ่านการพิจารณา' : signer.decision === 'rejected' ? 'ไม่อนุญาต' : 'ส่งกลับแก้ไข';
-  pdf.space(3);
-  pdf.text(
-    `บันทึกในระบบ: ${result} ${nowrap(formatThaiDateTime(signer.decidedAt))}` +
-      (signer.actingName ? ` โดย ${signer.actingName} (พิจารณาแทน)` : ''),
-    { size: 8.5, color: MUTED, align: 'center' },
-  );
 }
 
 export async function renderClassLeaveLetter(
@@ -159,13 +124,13 @@ export async function renderClassLeaveLetter(
       'คน ดังรายชื่อแนบท้ายแบบขออนุญาตเข้าร่วมกิจกรรม',
       { value: data.activityName, min: 200 },
       'ใน',
-      ...dateFields(data.startDate),
+      ...dateFields(data.startDate, { weekday: true }),
       'ถึง',
-      ...dateFields(data.endDate ?? data.startDate),
+      ...dateFields(data.endDate ?? data.startDate, { weekday: true }),
       'ระหว่างเวลา',
-      { value: data.timeRange?.start, min: 40 },
+      { value: thaiClock(data.timeRange?.start), min: 40 },
       'น. ถึง เวลา',
-      { value: data.timeRange?.end, min: 40 },
+      { value: thaiClock(data.timeRange?.end), min: 40 },
       'น. ณ',
       { value: data.location, min: 190 },
     ],
@@ -311,32 +276,7 @@ export async function renderClassLeaveLetter(
   }
 
   pdf.space(14);
-  pdf.heading('บันทึกการพิจารณาในระบบ');
-  pdf.text(
-    'บันทึกจากบัญชีผู้ใช้ที่ยืนยันตัวตนในระบบ ไม่ใช่ลายมือชื่อ และไม่ใช่การลงนามอิเล็กทรอนิกส์ตามกฎหมาย',
-    { size: 9.5, color: MUTED, after: 4 },
-  );
-  if (data.approvals === null) {
-    pdf.text('ยังไม่ได้ส่งเสนออนุมัติ', { size: 10.5, color: MUTED });
-  } else {
-    pdf.table(
-      [
-        { header: 'ขั้นตอน', width: 27 },
-        { header: 'ผู้ดำเนินการ', width: 22 },
-        { header: 'ผล', width: 13 },
-        { header: 'วันเวลา', width: 21 },
-        { header: 'ความเห็น', width: 17 },
-      ],
-      data.approvals.map((entry) => [
-        entry.stepName,
-        entry.actorName,
-        entry.actionLabel,
-        nowrap(formatThaiDateTime(entry.at)),
-        entry.comment ?? '',
-      ]),
-      'ยังไม่มีการพิจารณา',
-    );
-  }
+  approvalRecord(pdf, data.approvals);
 
   return pdf.finish({
     footer: `TUNS Academic Office · ${data.referenceNo} · สถานะ: ${data.statusLabel}`,

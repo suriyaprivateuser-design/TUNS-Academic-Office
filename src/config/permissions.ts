@@ -125,7 +125,8 @@ const TEACHER: RoleGrants = merge(STAFF_BASE, AUTHOR);
 const DEPARTMENT_HEAD: RoleGrants = merge(TEACHER, {
   'documents.incoming': grant('department', 'view'),
   'documents.approvals': grant('department', 'view', 'approve', 'reject', 'return'),
-  'documents.memos': grant('department', 'view'),
+  // หัวหน้ากลุ่มสาระฯ ลงนามในแบบ วก. ของครูในกลุ่ม จึงเปิดเอกสารพิมพ์ได้
+  'documents.memos': grant('department', 'view', 'export'),
   'classLeave.requests': grant('department', 'view'),
   'classLeave.approvals': grant('department', 'view', 'approve', 'reject', 'return'),
   'classLeave.attendance': grant('department', 'view'),
@@ -259,6 +260,8 @@ const EXECUTIVE_VIEW: RoleGrants = merge(
     'intelligence.reports',
   ),
   {
+    // ผู้บริหารเป็นผู้ลงนามในแบบ วก. จึงเปิดเอกสารพิมพ์ได้ทุกฉบับที่เห็น
+    'documents.memos': grant('all', 'view', 'export'),
     'intelligence.reports': grant('all', 'view', 'export'),
     'classLeave.analytics': grant('all', 'view', 'export'),
   },

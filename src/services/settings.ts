@@ -43,6 +43,8 @@ export const SETTING_KEYS = {
   demoData: 'system.demo_data',
   schoolName: 'school.name_th',
   schoolCrestFileId: 'school.crest_file_id',
+  /** ที่อยู่สำหรับหัวหนังสือถึงบุคคลภายนอก (วก.5) — ไม่มีค่าเริ่มต้น ระบบไม่สมมติที่อยู่ของโรงเรียน */
+  schoolAddress: 'school.address',
   adminContact: 'school.admin_contact',
   cumulativePeriodWarning: 'class_leave.cumulative_period_warning',
 } as const;
@@ -88,6 +90,7 @@ export async function putSetting(
 
 export interface SchoolIdentity {
   schoolName: string;
+  address: string | null;
   crestFileId: string | null;
   adminContact: string | null;
   isDemoData: boolean;
@@ -96,12 +99,14 @@ export interface SchoolIdentity {
 export async function getSchoolIdentity(db: Db): Promise<SchoolIdentity> {
   const values = await getSettings(db, [
     SETTING_KEYS.schoolName,
+    SETTING_KEYS.schoolAddress,
     SETTING_KEYS.schoolCrestFileId,
     SETTING_KEYS.adminContact,
     SETTING_KEYS.demoData,
   ]);
   return {
     schoolName: values[SETTING_KEYS.schoolName] || SYSTEM.schoolNameTh,
+    address: values[SETTING_KEYS.schoolAddress] || null,
     crestFileId: values[SETTING_KEYS.schoolCrestFileId] || null,
     adminContact: values[SETTING_KEYS.adminContact] || null,
     isDemoData: values[SETTING_KEYS.demoData] === 'true',
