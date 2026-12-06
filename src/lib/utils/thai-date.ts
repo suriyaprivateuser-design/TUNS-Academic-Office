@@ -47,6 +47,20 @@ export function formatThaiDateFull(input: DateInput): string {
   return weekday ? `${weekday}ที่ ${formatThaiDate(input)}` : '';
 }
 
+/** ส่วนประกอบของวันที่สำหรับกรอกลงช่องของแบบฟอร์มราชการ: “วัน…ที่ … เดือน … พ.ศ. …” */
+export function thaiDateParts(
+  input: DateInput | null | undefined,
+): { weekday: string; day: string; month: string; year: string } | null {
+  if (input === null || input === undefined || input === '') return null;
+  if (Number.isNaN(toDate(input).getTime())) return null;
+  return {
+    weekday: format(input, { weekday: 'long' }).replace(/^วัน/, ''),
+    day: format(input, { day: 'numeric' }),
+    month: format(input, { month: 'long' }),
+    year: format(input, { year: 'numeric' }).replace(/\D/g, ''),
+  };
+}
+
 /** 10:15 น. */
 export function formatThaiTime(input: DateInput): string {
   const time = format(input, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });

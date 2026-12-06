@@ -2,6 +2,7 @@ import { writeFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { renderClassLeaveLetter } from '@/lib/pdf/class-leave-letter';
 import { ApprovalRequests } from '@/schemas/database/document';
+import { UserRoles } from '@/schemas/database/master';
 import { EMPTY_CLASS_LEAVE_DRAFT, type ClassLeaveDraftInput } from '@/schemas/forms/class-leave';
 import { createDraft, decideClassLeave, submitRequest } from '@/services/class-leave';
 import { getLetterData } from '@/services/class-leave-letter';
@@ -94,6 +95,34 @@ describe('class leave letter', () => {
     expect(data.days[0]).toMatchObject({ periods: '1, 2, 3', note: 'ออกเดินทาง 07.30 น.' });
     expect(data.days[1]?.periods).not.toBe('–');
     expect(data.impacts.length).toBeGreaterThan(0);
+    // ช่องของแบบ วก.3: หน้าที่ของผู้ขอ ช่วงเวลา และช่องพิจารณาที่ยังว่าง
+    expect(data.ownerDuty).toMatch(/^ครูผู้สอนกลุ่มสาระการเรียนรู้/);
+    expect(data.timeRange?.start).toMatch(/^\d{2}:\d{2}$/);
+    expect((data.timeRange?.start ?? '') < (data.timeRange?.end ?? '')).toBe(true);
+    expect(data.signers.deputy).toMatchObject({ decision: null, decidedAt: null });
+    expect(data.signers.director).toMatchObject({ decision: null, decidedAt: null });
+  });
+
+  it('prints the name of an office holder only when exactly one person holds the office', async () => {
+    const before = await getLetterData(ctx.db, as('teacher-sci'), requestId, FIXED_DATE);
+    expect(before.signers.director.name).toBe(as('director').displayName);
+    expect(before.signers.deputy.name).toBe(as('deputy').displayName);
+
+    // มีรองผู้อำนวยการกลุ่มบริหารวิชาการสองคน → ระบบไม่เดาว่าใครลงนาม เว้นให้กรอกเอง
+    const uow = ctx.db.unitOfWork({ action: 'test.addDeputy', actorId: null });
+    uow.add(
+      ctx.db.repo(UserRoles).insert({
+        user_id: as('academic-head').id,
+        role_id: 'deputy_director',
+        department_id: null,
+        unit_id: null,
+        status: 'active',
+      }),
+    );
+    await uow.commit();
+    const after = await getLetterData(ctx.db, as('teacher-sci'), requestId, FIXED_DATE);
+    expect(after.signers.deputy.name).toBeNull();
+    expect(after.signers.director.name).toBe(as('director').displayName);
   });
 
   it('renders a multi-page PDF with embedded fonts', async () => {
@@ -123,6 +152,10 @@ describe('class leave letter', () => {
       'อนุมัติ/ผ่าน',
     ]);
     expect(data.approvals?.[1]).toMatchObject({ comment: 'เห็นควรอนุญาต' });
+    // ช่องพิจารณาในแบบ วก.3 มาจากขั้นของรองผู้อำนวยการและผู้อำนวยการ พร้อมวันเวลาที่บันทึกในระบบ
+    expect(data.signers.deputy).toMatchObject({ decision: 'approved', name: as('deputy').displayName, actingName: null });
+    expect(data.signers.director).toMatchObject({ decision: 'approved', name: as('director').displayName });
+    expect(data.signers.director.decidedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     const pdf = await renderClassLeaveLetter(data, { creationDate: FIXED_DATE });
     expect(pageCount(pdf)).toBeGreaterThanOrEqual(3);
     if (process.env.PDF_OUT) writeFileSync(`${process.env.PDF_OUT}-approved.pdf`, pdf);

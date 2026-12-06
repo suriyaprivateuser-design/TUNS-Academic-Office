@@ -1,19 +1,35 @@
 /**
- * หนังสือขอเวลาเรียน (PDF ที่ระบบสร้างเอง)
+ * แบบขออนุญาตนำนักเรียนเข้าร่วมกิจกรรม (วก.3) — สร้างจากคำร้องขอเวลาเรียนในระบบ
  *
- * ใช้แสดงตัวอย่างและพิมพ์ได้ทันทีโดยไม่ต้องพึ่งบริการภายนอก รูปแบบเป็นกลาง ไม่เลียนแบบแบบฟอร์มทางการ:
- *   - ไม่มีตราครุฑ ตราโรงเรียน หรือลายมือชื่อ (ข้อ 40)
- *   - ส่วน “บันทึกการพิจารณา” เป็นข้อมูลจากระบบ (ใคร ทำอะไร เมื่อใด) ไม่ใช่การลงนาม
- *   - เอกสารที่ยังไม่อนุมัติมีลายน้ำบอกสถานะทุกหน้า
- * เมื่อโรงเรียนมอบแม่แบบทางการ (Google Docs Template พร้อมตราที่ได้รับอนุญาต) ให้ใช้แม่แบบนั้นแทน
+ * ถ้อยคำและลำดับช่องกรอกตามแบบฟอร์มของโรงเรียน (docs/ACADEMIC_FORMS.md)
+ *   หน้า 1  แบบขออนุญาต พร้อมช่องพิจารณาของรองผู้อำนวยการกลุ่มบริหารวิชาการและผู้อำนวยการ
+ *   หน้า 2  รายชื่อนักเรียนเข้าร่วมกิจกรรม
+ *   ต่อท้าย ข้อมูลประกอบจากระบบ: วัน/คาบที่ขอ คาบเรียนที่ได้รับผลกระทบ และบันทึกการพิจารณา
+ *
+ * ข้อ 40: ไม่มีตราครุฑ ตราโรงเรียน หรือลายมือชื่อ — เส้น “ลงชื่อ” เว้นว่างไว้สำหรับลงนามจริงหลังพิมพ์
+ * เครื่องหมายในช่อง อนุญาต/ไม่อนุญาต คือผลที่บันทึกในระบบ (มีวันเวลากำกับ) ไม่ใช่การลงนาม
+ * เอกสารที่ยังไม่อนุมัติมีลายน้ำบอกสถานะทุกหน้า
  */
 import 'server-only';
-import { formatThaiDate, formatThaiDateFull, formatThaiDateRange, formatThaiDateTime } from '@/lib/utils/thai-date';
-import { PdfBuilder } from './builder';
+import {
+  formatThaiDate,
+  formatThaiDateFull,
+  formatThaiDateTime,
+  thaiDateParts,
+} from '@/lib/utils/thai-date';
+import { PdfBuilder, type Inline } from './builder';
+
+/** ผลการพิจารณาของผู้ลงนามหนึ่งช่องในแบบฟอร์ม (ที่มา: services/form-signers) */
+export interface LetterSigner {
+  name: string | null;
+  decision: 'approved' | 'rejected' | 'returned' | null;
+  decidedAt: string | null;
+  actingName: string | null;
+  comment: string | null;
+}
 
 export interface ClassLeaveLetterData {
   schoolName: string;
-  unitName: string;
   referenceNo: string;
   requestVersion: number;
   /** ป้ายสถานะภาษาไทย เช่น “ฉบับร่าง” “อนุมัติ” */
@@ -30,10 +46,14 @@ export interface ClassLeaveLetterData {
   objective: string | null;
   ownerName: string;
   ownerPosition: string | null;
+  /** “ปฏิบัติหน้าที่” ตามแบบ: หัวหน้างาน… / หัวหน้ากลุ่มสาระการเรียนรู้… / ครูผู้สอนกลุ่มสาระการเรียนรู้… */
+  ownerDuty: string | null;
   departmentName: string | null;
   coOwnerNames: string[];
   startDate: string | null;
   endDate: string | null;
+  /** ช่วงเวลาของกิจกรรม (เวลาเริ่มของคาบแรกสุด – เวลาเลิกของคาบท้ายสุด) null = ยังไม่ทราบ */
+  timeRange: { start: string; end: string } | null;
   days: { date: string; modeLabel: string; periods: string; time: string | null; note: string | null }[];
   students: { code: string; name: string; classroomName: string | null; studentNo: number | null }[];
   impacts: {
@@ -50,56 +70,199 @@ export interface ClassLeaveLetterData {
   approvals:
     | { stepName: string; actorName: string; actionLabel: string; at: string; comment: string | null }[]
     | null;
+  signers: { deputy: LetterSigner; director: LetterSigner };
 }
 
+const MUTED = '#5C4A3D';
+
 /** ช่องว่างไม่ตัดคำ: วันที่และเวลาในตารางต้องไม่ถูกตัดกลาง */
-const nowrap = (text: string) => text.replace(/ /g, '\u00A0');
+const nowrap = (text: string) => text.replace(/ /g, ' ');
+
+function dateFields(date: string | null): Inline[] {
+  const parts = thaiDateParts(date);
+  return [
+    'วัน',
+    { value: parts?.weekday, min: 46 },
+    'ที่',
+    { value: parts?.day, min: 24 },
+    'เดือน',
+    { value: parts?.month, min: 62 },
+    'พ.ศ.',
+    { value: parts?.year, min: 34 },
+  ];
+}
+
+/** บันทึกผลการพิจารณาใต้ช่องลงชื่อ — บอกชัดว่าเป็นข้อมูลจากระบบ */
+function decisionNote(pdf: PdfBuilder, signer: LetterSigner): void {
+  if (!signer.decidedAt) return;
+  const result =
+    signer.decision === 'approved' ? 'ผ่านการพิจารณา' : signer.decision === 'rejected' ? 'ไม่อนุญาต' : 'ส่งกลับแก้ไข';
+  pdf.space(3);
+  pdf.text(
+    `บันทึกในระบบ: ${result} ${nowrap(formatThaiDateTime(signer.decidedAt))}` +
+      (signer.actingName ? ` โดย ${signer.actingName} (พิจารณาแทน)` : ''),
+    { size: 8.5, color: MUTED, align: 'center' },
+  );
+}
 
 export async function renderClassLeaveLetter(
   data: ClassLeaveLetterData,
   options: { creationDate?: Date } = {},
 ): Promise<Uint8Array> {
   const pdf = new PdfBuilder({
-    title: `หนังสือขอเวลาเรียน ${data.referenceNo}`,
+    title: `แบบขออนุญาตนำนักเรียนเข้าร่วมกิจกรรม (วก.3) ${data.referenceNo}`,
     subject: data.activityName,
     author: data.ownerName,
     creationDate: options.creationDate,
   });
+  const studentCount = data.students.length;
+  const documentDate = thaiDateParts(data.documentDate);
+  const requesterSignature = () =>
+    pdf.columns(
+      [
+        () => undefined,
+        (column) =>
+          column.signature({
+            name: data.ownerName,
+            role: `ตำแหน่ง ${data.ownerPosition ?? '..............................'}`,
+          }),
+      ],
+      { gap: 0, height: 80 },
+    );
 
-  pdf.text(data.schoolName, { size: 13, bold: true, align: 'center' });
-  pdf.text(data.unitName, { size: 11, align: 'center', after: 4 });
-  pdf.text('หนังสือขอเวลาเรียน', { size: 15, bold: true, align: 'center', after: 4 });
-  pdf.rule();
-
-  pdf.field('เลขอ้างอิง', `${data.referenceNo}${data.requestVersion > 1 ? ` (แก้ไขครั้งที่ ${data.requestVersion - 1})` : ''}`);
-  pdf.field('วันที่', formatThaiDate(data.documentDate));
-  if (data.termLabel) pdf.field('ภาคเรียน', data.termLabel);
-  pdf.field('เรื่อง', 'ขออนุญาตนำนักเรียนเข้าร่วมกิจกรรมและขอเวลาเรียน');
-  pdf.field('เรียน', `ผู้อำนวยการ${data.schoolName}`);
-  pdf.space(8);
-
-  const requester = [
-    data.ownerName,
-    data.ownerPosition ? `ตำแหน่ง${data.ownerPosition}` : null,
-    data.departmentName ? `กลุ่มสาระการเรียนรู้${data.departmentName}` : null,
-  ]
-    .filter(Boolean)
-    .join(' ');
-  const period = data.startDate ? formatThaiDateRange(data.startDate, data.endDate) : 'ยังไม่ได้กำหนดวัน';
-  pdf.text(
-    `ด้วยข้าพเจ้า ${requester}${data.coOwnerNames.length > 0 ? ` พร้อมด้วย ${data.coOwnerNames.join(', ')}` : ''} ` +
-      `มีความประสงค์นำนักเรียนจำนวน ${data.students.length.toLocaleString('th-TH')} คน เข้าร่วมกิจกรรม “${data.activityName}” ` +
-      `(${data.activityTypeLabel})${data.location ? ` ณ ${data.location}` : ''} ในวันที่ ${period} ` +
-      `รวม ${data.days.length} วัน`,
+  // ── หน้า 1: แบบขออนุญาต ─────────────────────────────────────────────────────
+  pdf.tag('วก.3 (หน้า 1)');
+  pdf.text('แบบขออนุญาตนำนักเรียนเข้าร่วมกิจกรรม', { size: 15, bold: true, align: 'center', after: 6 });
+  pdf.flow(
+    [
+      'วันที่',
+      { value: documentDate?.day, min: 26 },
+      'เดือน',
+      { value: documentDate?.month, min: 70 },
+      'พ.ศ.',
+      { value: documentDate?.year, min: 36 },
+    ],
+    { align: 'right', after: 4 },
+  );
+  pdf.flow([{ bold: 'เรื่อง' }, '  ขออนุญาตนำนักเรียนเข้าร่วมกิจกรรม', { value: data.activityName, min: 160 }]);
+  pdf.flow([{ bold: 'เรียน' }, `  ผู้อำนวยการ${data.schoolName}`], { after: 6 });
+  pdf.flow(
+    [
+      'ด้วยข้าพเจ้า',
+      { value: data.ownerName, min: 170 },
+      'ตำแหน่ง',
+      { value: data.ownerPosition, min: 110 },
+      'ปฏิบัติหน้าที่',
+      { value: data.ownerDuty, min: 230 },
+      'มีความประสงค์ขออนุญาตนำนักเรียน จำนวน',
+      { value: studentCount > 0 ? studentCount.toLocaleString('th-TH') : null, min: 34 },
+      'คน ดังรายชื่อแนบท้ายแบบขออนุญาตเข้าร่วมกิจกรรม',
+      { value: data.activityName, min: 200 },
+      'ใน',
+      ...dateFields(data.startDate),
+      'ถึง',
+      ...dateFields(data.endDate ?? data.startDate),
+      'ระหว่างเวลา',
+      { value: data.timeRange?.start, min: 40 },
+      'น. ถึง เวลา',
+      { value: data.timeRange?.end, min: 40 },
+      'น. ณ',
+      { value: data.location, min: 190 },
+    ],
     { firstLineIndent: 36, after: 4 },
   );
-  if (data.rationale) pdf.text(`เหตุผลและความจำเป็น: ${data.rationale}`, { firstLineIndent: 36, after: 4 });
-  if (data.objective) pdf.text(`วัตถุประสงค์: ${data.objective}`, { firstLineIndent: 36, after: 4 });
+  pdf.text('จึงเรียนมาเพื่อโปรดพิจารณา', { firstLineIndent: 36 });
+  requesterSignature();
+  pdf.space(10);
+
+  const { deputy, director } = data.signers;
+  pdf.columns(
+    [
+      (column) => {
+        column.text('เรียน รองผู้อำนวยการกลุ่มบริหารวิชาการ', { size: 11, bold: true, after: 2 });
+        column.flow(
+          [
+            'เห็นควร  ',
+            { check: deputy.decision === 'approved', round: true },
+            ' อนุญาต    ',
+            { check: deputy.decision === 'rejected', round: true },
+            ' ไม่อนุญาต',
+          ],
+          { size: 11 },
+        );
+        column.signature({ name: deputy.name, role: 'รองผู้อำนวยการกลุ่มบริหารวิชาการ' });
+        decisionNote(column, deputy);
+      },
+      (column) => {
+        column.text(`เรียน ผู้อำนวยการ${data.schoolName}`, { size: 11, bold: true, after: 2 });
+        column.flow(
+          [
+            { check: director.decision === 'approved', round: true },
+            ' อนุญาต    ',
+            { check: director.decision === 'rejected', round: true },
+            ' ไม่อนุญาต',
+          ],
+          { size: 11 },
+        );
+        column.signature({ name: director.name, role: `ผู้อำนวยการ${data.schoolName}` });
+        decisionNote(column, director);
+      },
+    ],
+    { border: true, gap: 12, height: 150 },
+  );
+  pdf.space(10);
+
+  pdf.text('หมายเหตุ', { size: 10.5, bold: true });
+  pdf.text('1. ผู้ขออนุญาตต้องส่งแบบขออนุญาตล่วงหน้า อย่างน้อย 1 วันทำการที่กลุ่มบริหารวิชาการ', {
+    size: 10.5,
+    indent: 12,
+  });
   pdf.text(
-    'จึงเรียนมาเพื่อโปรดพิจารณาอนุญาตให้นักเรียนตามบัญชีรายชื่อแนบท้าย เข้าร่วมกิจกรรมและขอเวลาเรียนตามวันและคาบดังนี้',
-    { firstLineIndent: 36, after: 6 },
+    '2. เมื่อได้รับการอนุญาตแล้ว ให้ถ่ายเอกสารแบบขออนุญาตและนำมอบครูประจำชั้นของนักเรียนที่ไปร่วมกิจกรรมหรือปฏิบัติกิจกรรม ' +
+      'ติดในสมุดบันทึกการสอนเพื่อให้ครูประจำวิชารับทราบ',
+    { size: 10.5, indent: 12 },
   );
 
+  // ── หน้า 2: รายชื่อนักเรียน ──────────────────────────────────────────────────
+  pdf.newPage();
+  pdf.tag('วก.3 (หน้า 2)');
+  pdf.text('รายชื่อนักเรียนเข้าร่วมกิจกรรม', { size: 15, bold: true, align: 'center', after: 4 });
+  pdf.flow(['เข้าร่วมกิจกรรม', { value: data.activityName, min: 320 }], { align: 'center', after: 8 });
+  pdf.table(
+    [
+      { header: 'ที่', width: 8, align: 'center' },
+      { header: 'รายชื่อนักเรียน', width: 47 },
+      { header: 'ระดับชั้น/ห้อง', width: 21, align: 'center' },
+      { header: 'หมายเหตุ', width: 24 },
+    ],
+    data.students.map((student, index) => [
+      String(index + 1),
+      student.name,
+      student.classroomName ?? '',
+      // แบบกระดาษเว้นช่องนี้ไว้ให้เขียน — ระบบพิมพ์เลขประจำตัวและเลขที่ เพื่อให้ครูประจำวิชาตรวจรายชื่อได้ตรงคน
+      nowrap(`${student.code}${student.studentNo ? ` เลขที่ ${student.studentNo}` : ''}`),
+    ]),
+    { grid: true, size: 10.5, emptyText: 'ยังไม่ได้เลือกนักเรียน' },
+  );
+  pdf.space(6);
+  requesterSignature();
+
+  // ── ข้อมูลประกอบจากระบบ ──────────────────────────────────────────────────────
+  pdf.newPage();
+  pdf.tag('ข้อมูลประกอบ วก.3');
+  pdf.text('ข้อมูลประกอบการพิจารณาจากระบบ', { size: 14, bold: true, align: 'center' });
+  pdf.text(`${data.activityName} · ${data.referenceNo}`, { size: 10.5, color: MUTED, align: 'center', after: 8 });
+
+  pdf.field('เลขอ้างอิง', `${data.referenceNo}${data.requestVersion > 1 ? ` (แก้ไขครั้งที่ ${data.requestVersion - 1})` : ''}`);
+  pdf.field('ประเภทกิจกรรม', data.activityTypeLabel);
+  if (data.termLabel) pdf.field('ภาคเรียน', data.termLabel);
+  if (data.departmentName) pdf.field('กลุ่มสาระฯ', data.departmentName);
+  if (data.coOwnerNames.length > 0) pdf.field('ผู้ร่วมรับผิดชอบ', data.coOwnerNames.join(', '));
+  if (data.rationale) pdf.field('เหตุผล', data.rationale);
+  if (data.objective) pdf.field('วัตถุประสงค์', data.objective);
+  pdf.space(8);
+
+  pdf.heading('วันและคาบที่ขอเวลาเรียน');
   pdf.table(
     [
       { header: 'วันที่', width: 32 },
@@ -117,63 +280,16 @@ export async function renderClassLeaveLetter(
     ]),
     'ยังไม่ได้กำหนดวันและคาบ',
   );
-  pdf.space(14);
-
-  pdf.field('ผู้จัดทำ', [data.ownerName, data.ownerPosition].filter(Boolean).join(' · '));
-  pdf.space(10);
-
-  pdf.heading('บันทึกการพิจารณาในระบบ');
-  pdf.text(
-    'บันทึกจากบัญชีผู้ใช้ที่ยืนยันตัวตนในระบบ เอกสารฉบับนี้ไม่มีลายมือชื่อ และไม่ใช่การลงนามอิเล็กทรอนิกส์ตามกฎหมาย',
-    { size: 9.5, color: '#5C4A3D', after: 4 },
-  );
-  if (data.approvals === null) {
-    pdf.text('ยังไม่ได้ส่งเสนออนุมัติ', { size: 10.5, color: '#5C4A3D' });
-  } else {
-    pdf.table(
-      [
-        { header: 'ขั้นตอน', width: 27 },
-        { header: 'ผู้ดำเนินการ', width: 22 },
-        { header: 'ผล', width: 13 },
-        { header: 'วันเวลา', width: 21 },
-        { header: 'ความเห็น', width: 17 },
-      ],
-      data.approvals.map((entry) => [
-        entry.stepName,
-        entry.actorName,
-        entry.actionLabel,
-        nowrap(formatThaiDateTime(entry.at)),
-        entry.comment ?? '',
-      ]),
-      'ยังไม่มีการพิจารณา',
-    );
-  }
-
-  pdf.newPage();
-  pdf.heading(`บัญชีรายชื่อนักเรียน (${data.students.length.toLocaleString('th-TH')} คน)`, 13);
-  pdf.text(`แนบท้ายหนังสือขอเวลาเรียน ${data.referenceNo} · ${data.activityName}`, { size: 10.5, color: '#5C4A3D', after: 6 });
-  pdf.table(
-    [
-      { header: 'ที่', width: 7, align: 'right' },
-      { header: 'เลขประจำตัว', width: 15 },
-      { header: 'ชื่อ–นามสกุล', width: 48 },
-      { header: 'ห้อง', width: 16 },
-      { header: 'เลขที่', width: 10, align: 'right' },
-    ],
-    data.students.map((student, index) => [
-      String(index + 1),
-      student.code,
-      student.name,
-      student.classroomName ?? '–',
-      student.studentNo ? String(student.studentNo) : '–',
-    ]),
-    'ยังไม่ได้เลือกนักเรียน',
-  );
 
   if (data.impacts.length > 0) {
-    pdf.space(18);
-    pdf.heading('คาบเรียนที่ได้รับผลกระทบ', 13);
-    pdf.text('คำนวณจากตารางเรียนในระบบ ณ เวลาที่ส่งคำร้อง', { size: 10.5, color: '#5C4A3D', after: 6 });
+    pdf.space(14);
+    pdf.heading('คาบเรียนที่ได้รับผลกระทบ');
+    pdf.text(
+      data.isDraftPreview
+        ? 'คำนวณจากตารางเรียนในระบบ ณ เวลาที่สร้างเอกสารฉบับนี้'
+        : 'คำนวณจากตารางเรียนในระบบ ณ เวลาที่ส่งคำร้อง',
+      { size: 10, color: MUTED, after: 4 },
+    );
     pdf.table(
       [
         { header: 'วันที่', width: 22 },
@@ -191,6 +307,34 @@ export async function renderClassLeaveLetter(
         impact.teacherName ?? '–',
         String(impact.studentCount),
       ]),
+    );
+  }
+
+  pdf.space(14);
+  pdf.heading('บันทึกการพิจารณาในระบบ');
+  pdf.text(
+    'บันทึกจากบัญชีผู้ใช้ที่ยืนยันตัวตนในระบบ ไม่ใช่ลายมือชื่อ และไม่ใช่การลงนามอิเล็กทรอนิกส์ตามกฎหมาย',
+    { size: 9.5, color: MUTED, after: 4 },
+  );
+  if (data.approvals === null) {
+    pdf.text('ยังไม่ได้ส่งเสนออนุมัติ', { size: 10.5, color: MUTED });
+  } else {
+    pdf.table(
+      [
+        { header: 'ขั้นตอน', width: 27 },
+        { header: 'ผู้ดำเนินการ', width: 22 },
+        { header: 'ผล', width: 13 },
+        { header: 'วันเวลา', width: 21 },
+        { header: 'ความเห็น', width: 17 },
+      ],
+      data.approvals.map((entry) => [
+        entry.stepName,
+        entry.actorName,
+        entry.actionLabel,
+        nowrap(formatThaiDateTime(entry.at)),
+        entry.comment ?? '',
+      ]),
+      'ยังไม่มีการพิจารณา',
     );
   }
 

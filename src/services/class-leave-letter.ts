@@ -6,15 +6,15 @@
  */
 import 'server-only';
 import { DOCUMENT_STATUS_META, LEAVE_DAY_MODES, type DocumentStatus } from '@/config/reference';
-import { SYSTEM } from '@/config/school';
 import { forbidden } from '@/lib/errors';
 import type { ClassLeaveLetterData } from '@/lib/pdf/class-leave-letter';
 import { toSchoolDate } from '@/lib/utils/thai-date';
 import type { Db } from '@/repositories/db';
 import { ClassLeaveRequests } from '@/schemas/database/class-leave';
-import { Departments, Teachers, Users } from '@/schemas/database/master';
+import { AcademicUnits, Departments, Teachers, UserRoles, Users } from '@/schemas/database/master';
 import { getApprovalDetail, type TimelineEntry } from './approvals';
 import { classLeaveAdapter, getRequestDetail, previewImpact } from './class-leave';
+import { getFormSigners } from './form-signers';
 import type { CurrentUser } from './identity';
 import { getCurrentTerm, getSchoolIdentity } from './settings';
 
@@ -52,22 +52,39 @@ export async function getLetterData(
   const detail = await getRequestDetail(db, user, requestId);
   if (detail.scopedToViewer) throw forbidden('เอกสารฉบับเต็มเปิดได้เฉพาะผู้จัดทำและผู้พิจารณา');
 
-  const [row, users, teachers, departments, school, term, approval] = await Promise.all([
+  const [row, users, teachers, departments, units, roles, school, term, approval, signers] = await Promise.all([
     db.repo(ClassLeaveRequests).byId(requestId),
     db.repo(Users).all(),
     db.repo(Teachers).all(),
     db.repo(Departments).all(),
+    db.repo(AcademicUnits).all(),
+    db.repo(UserRoles).filter((role) => role.user_id === detail.item.ownerId && role.status === 'active'),
     getSchoolIdentity(db),
     getCurrentTerm(db),
     detail.item.approvalRequestId
       ? getApprovalDetail(db, user, [classLeaveAdapter], detail.item.approvalRequestId).catch(() => null)
       : null,
+    getFormSigners(db, { departmentId: detail.departmentId, approvalRequestId: detail.item.approvalRequestId }),
   ]);
   const userById = new Map(users.map((item) => [item.id, item]));
   const teacherById = new Map(teachers.map((item) => [item.id, item]));
   const owner = userById.get(detail.item.ownerId);
   const ownerTeacher = teacherById.get(owner?.teacher_id ?? '');
   const departmentName = departments.find((item) => item.id === detail.departmentId)?.name_th ?? null;
+
+  // “ปฏิบัติหน้าที่” ตามแบบ วก.3: หัวหน้างาน / หัวหน้ากลุ่มสาระการเรียนรู้ / ครูผู้สอนกลุ่มสาระการเรียนรู้
+  const headOfDepartment = roles.find((role) => role.role_id === 'department_head' && role.department_id);
+  const headOfUnit = roles.find((role) => role.role_id === 'unit_head' && role.unit_id);
+  const nameOfDepartment = (id: string | null) => departments.find((item) => item.id === id)?.name_th ?? null;
+  const headDepartmentName = nameOfDepartment(headOfDepartment?.department_id ?? null);
+  const headUnitName = units.find((item) => item.id === headOfUnit?.unit_id)?.name_th ?? null;
+  const ownerDuty = headDepartmentName
+    ? `หัวหน้ากลุ่มสาระการเรียนรู้${headDepartmentName}`
+    : headUnitName
+      ? `หัวหน้างาน${headUnitName}`
+      : departmentName
+        ? `ครูผู้สอนกลุ่มสาระการเรียนรู้${departmentName}`
+        : null;
 
   let students: ClassLeaveLetterData['students'];
   let days: ClassLeaveLetterData['days'];
@@ -124,10 +141,19 @@ export async function getLetterData(
     }));
   }
 
+  // ช่วงเวลาตามแบบ (“ระหว่างเวลา … น. ถึง เวลา … น.”): ระบุได้เมื่อทุกวันที่ขอมีเวลาของคาบเรียนในระบบ
+  const times = days.map((day) => /^(\d{2}:\d{2})–(\d{2}:\d{2})/.exec(day.time ?? ''));
+  const timeRange =
+    times.length > 0 && times.every((match) => match !== null)
+      ? {
+          start: times.map((match) => match?.[1] ?? '').sort()[0] ?? '',
+          end: times.map((match) => match?.[2] ?? '').sort().at(-1) ?? '',
+        }
+      : null;
+
   const status = detail.item.status;
   return {
     schoolName: school.schoolName,
-    unitName: SYSTEM.unitNameTh,
     referenceNo: detail.item.referenceNo,
     requestVersion: detail.requestVersion,
     statusLabel: DOCUMENT_STATUS_META[status].label,
@@ -142,12 +168,14 @@ export async function getLetterData(
     objective: detail.objective,
     ownerName: detail.item.ownerName,
     ownerPosition: ownerTeacher?.position ?? null,
+    ownerDuty,
     departmentName,
     coOwnerNames: (row?.co_owner_ids ?? [])
       .map((id) => userById.get(id)?.display_name)
       .filter((name): name is string => Boolean(name)),
     startDate: days[0]?.date ?? null,
     endDate: days[days.length - 1]?.date ?? null,
+    timeRange,
     days,
     students,
     impacts,
@@ -165,5 +193,6 @@ export async function getLetterData(
           comment: entry.comment,
         }))
       : null,
+    signers: { deputy: signers.deputy, director: signers.director },
   };
 }
