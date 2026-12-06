@@ -54,6 +54,26 @@ export function getLocalDataDir(): string | null {
   return dir?.trim() || '.data';
 }
 
+export type DemoSharedState = 'vercel-runtime-cache' | 'none';
+
+/**
+ * ที่เก็บสถานะร่วมของโหมดสาธิต — จำเป็นเมื่อโฮสต์รันหน้าเว็บกับ route ต่าง ๆ คนละ instance (เช่น Vercel)
+ * เพราะหน่วยความจำและดิสก์ของแต่ละ instance ไม่ได้ใช้ร่วมกัน
+ *   vercel-runtime-cache = Runtime Cache ของ Vercel (ข้อมูลหมดอายุได้ ใช้กับ Demo Data เท่านั้น)
+ *   none                 = ไม่ใช้ (ไฟล์ใน LOCAL_DATA_DIR หรือหน่วยความจำของ process เดียว)
+ * ถ้าไม่ระบุ: ใช้ vercel-runtime-cache เมื่อรันบน Vercel นอกนั้นไม่ใช้
+ */
+export function getDemoSharedState(): DemoSharedState {
+  const explicit = read('DEMO_SHARED_STATE');
+  if (explicit === 'vercel-runtime-cache' || explicit === 'none') return explicit;
+  return process.env.VERCEL === '1' ? 'vercel-runtime-cache' : 'none';
+}
+
+/** ขอบเขตของข้อมูลสาธิตร่วม: แยกตาม deployment เพื่อให้ทุก deployment เริ่มจากข้อมูลสาธิตชุดใหม่ */
+export function getDemoSharedScope(): string {
+  return read('VERCEL_DEPLOYMENT_ID') ?? read('VERCEL_GIT_COMMIT_SHA') ?? 'default';
+}
+
 export function getAppUrl(): string {
   return read('APP_URL') ?? read('AUTH_URL') ?? 'http://localhost:3000';
 }

@@ -4,23 +4,25 @@
 import 'server-only';
 import { getDataDriver, getGoogleWorkspaceStatus, getLocalDataDir } from '@/lib/env';
 import { AppError } from '@/lib/errors';
-import { getGoogleApiClient } from '@/lib/storage';
+import { getDemoSharedBlobs, getGoogleApiClient } from '@/lib/storage';
+import type { SharedBlobStore } from '@/lib/storage/shared-state';
 import { GoogleDriveAdapter } from './google-drive';
 import { LocalDriveAdapter } from './local-drive';
 import type { DriveAdapter } from './types';
 
 interface DriveGlobals {
-  __tunsDrive?: { key: string; adapter: DriveAdapter };
+  __tunsDrive?: { key: string; adapter: DriveAdapter; shared?: SharedBlobStore | null };
 }
 
 const globals = globalThis as typeof globalThis & DriveGlobals;
 
 export function getDrive(): DriveAdapter {
   if (getDataDriver() === 'local') {
+    const shared = getDemoSharedBlobs();
     const dataDir = getLocalDataDir();
-    const key = `local:${dataDir ?? ':memory:'}`;
-    if (globals.__tunsDrive?.key !== key) {
-      globals.__tunsDrive = { key, adapter: new LocalDriveAdapter(dataDir) };
+    const key = shared ? 'local:shared' : `local:${dataDir ?? ':memory:'}`;
+    if (globals.__tunsDrive?.key !== key || globals.__tunsDrive.shared !== shared) {
+      globals.__tunsDrive = { key, shared, adapter: new LocalDriveAdapter(dataDir, shared) };
     }
     return globals.__tunsDrive.adapter;
   }

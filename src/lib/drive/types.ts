@@ -100,7 +100,7 @@ export interface DriveAdapter {
  * (Google Drive ไม่มีส่วนนี้ — browser ส่งไฟล์ตรงไปยัง resumable session ของ Google)
  */
 export interface LocalUploadReceiver {
-  peekSession(sessionId: string): { size: number; fileId: string | null } | null;
+  peekSession(sessionId: string): Promise<{ size: number; fileId: string | null } | null>;
   receiveSessionUpload(sessionId: string, data: Uint8Array): Promise<DriveItem>;
 }
 

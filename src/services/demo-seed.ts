@@ -13,6 +13,7 @@ import { getDataDriver } from '@/lib/env';
 import { addDays, schoolWeekday, toSchoolDate } from '@/lib/utils/thai-date';
 import { Db } from '@/repositories/db';
 import { getStorage } from '@/lib/storage';
+import { isBulkWriter } from '@/lib/storage/types';
 import {
   AcademicUnits,
   AcademicYears,
@@ -511,12 +512,18 @@ async function seedServiceUsageSamples(db: Db): Promise<void> {
 export async function seedDemoDataIfEmpty(): Promise<boolean> {
   if (getDataDriver() !== 'local') return false;
   if (process.env.DEMO_SEED === 'false') return false;
-  const db = new Db(getStorage());
+  const storage = getStorage();
+  const db = new Db(storage);
   if ((await db.repo(Users).count()) > 0) return false;
-  await provisionReferenceData(db, null);
-  await seedMasterData(db);
-  await seedClassLeaveSamples(db);
-  await seedServiceUsageSamples(db);
+  const fill = async () => {
+    await provisionReferenceData(db, null);
+    await seedMasterData(db);
+    await seedClassLeaveSamples(db);
+    await seedServiceUsageSamples(db);
+  };
+  // เว็บสาธิตที่หลาย instance ใช้ข้อมูลร่วมกัน: เตรียมให้ครบในหน่วยความจำก่อน แล้วเผยแพร่ครั้งเดียว
+  if (isBulkWriter(storage)) await storage.bulk(fill);
+  else await fill();
   return true;
 }
 

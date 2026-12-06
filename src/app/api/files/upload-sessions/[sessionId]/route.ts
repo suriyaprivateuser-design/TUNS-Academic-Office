@@ -26,7 +26,7 @@ export async function PUT(request: NextRequest, context: { params: Promise<{ ses
   const drive = getDrive();
   if (!isLocalUploadReceiver(drive)) return errorCodeResponse('NOT_FOUND');
   const { sessionId } = await context.params;
-  const session = drive.peekSession(sessionId);
+  const session = await drive.peekSession(sessionId);
   const file = session?.fileId ? await getDb().repo(FileRegistry).byId(session.fileId) : null;
   // ไม่แยก “ไม่มี session” กับ “ไม่ใช่เจ้าของ” เพื่อไม่ให้เดารหัส session ได้
   if (!session || !file || file.uploaded_by !== user.id) return errorCodeResponse('NOT_FOUND');

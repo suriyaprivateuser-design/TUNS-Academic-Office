@@ -53,3 +53,15 @@ export interface StorageAdapter {
   /** ตรวจการอ่าน–เขียนจริง ห้ามคืน ok โดยไม่ได้ตรวจ */
   health(): Promise<StorageHealth>;
 }
+
+/**
+ * ความสามารถเพิ่มเติมของที่เก็บข้อมูล local: รวมงานเขียนต่อเนื่องจำนวนมากให้เผยแพร่ครั้งเดียว
+ * ตรวจจากรูปร่างของ object ไม่ใช้ instanceof (แต่ละ bundle ของ Next.js มีสำเนาของ class แยกกัน)
+ */
+export interface BulkWriter {
+  bulk<T>(work: () => Promise<T>): Promise<T>;
+}
+
+export function isBulkWriter(storage: StorageAdapter): storage is StorageAdapter & BulkWriter {
+  return typeof (storage as Partial<BulkWriter>).bulk === 'function';
+}

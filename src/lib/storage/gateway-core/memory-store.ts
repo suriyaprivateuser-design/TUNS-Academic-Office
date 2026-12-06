@@ -24,13 +24,17 @@ export class MemoryTableStore implements TableStore {
   onChange: (() => void) | null = null;
 
   constructor(initial?: MemoryData) {
-    if (initial) {
-      for (const [name, table] of Object.entries(initial)) {
-        this.tables.set(name, {
-          header: [...table.header],
-          rows: table.rows.map((row) => [...row]),
-        });
-      }
+    if (initial) this.load(initial);
+  }
+
+  /** แทนที่ข้อมูลทั้งหมดด้วยชุดที่ให้มา (ไม่เรียก onChange — ไม่ใช่การเขียนของ instance นี้) */
+  load(data: MemoryData): void {
+    this.tables.clear();
+    for (const [name, table] of Object.entries(data)) {
+      this.tables.set(name, {
+        header: [...table.header],
+        rows: table.rows.map((row) => [...row]),
+      });
     }
   }
 
