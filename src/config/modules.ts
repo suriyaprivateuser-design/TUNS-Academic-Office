@@ -288,9 +288,11 @@ export const SUBSYSTEMS = [
     path: '/documents/memos',
     icon: 'memo',
     phase: 2,
-    status: 'not_started',
-    released: false,
-    note: 'Schema พร้อม รอแม่แบบ Google Docs จริงของโรงเรียน',
+    status: 'implemented',
+    released: true,
+    note:
+      'จัดทำเอกสารตามแบบ วก.1–วก.13 ของโรงเรียนในระบบ (วก.3 ใช้ระบบขอเวลาเรียน) ส่งเสนอพิจารณาตามช่องลงนามของแบบ และออก PDF ตามแบบ — ' +
+      'ยังไม่มี: แม่แบบ Google Docs, ไฟล์แนบของแบบเหล่านี้, การจัดเก็บ PDF ลง Google Drive (PDF สร้างใหม่ทุกครั้งที่เปิด)',
   },
   {
     id: '02.5',

@@ -2,25 +2,20 @@
 
 import { CircleAlert, CircleCheck, FileSearch, Pencil } from 'lucide-react';
 import type { ReactNode } from 'react';
+import { ApprovalRoute, isRouteBlocked, type RouteState } from '@/components/shared/approval-route';
 import { Notice } from '@/components/shared/notice';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Skeleton } from '@/components/ui/skeleton';
 import { LEAVE_DAY_MODES, activityTypeLabel } from '@/config/reference';
-import { cn } from '@/lib/utils/cn';
 import { formatThaiDateFull } from '@/lib/utils/thai-date';
 import type { ClassLeaveDraftInput, ClassLeaveIssue } from '@/schemas/forms/class-leave';
 import type { StudentOption } from '@/services/class-leave';
 import type { AttachmentView } from '@/services/class-leave-files';
 import type { StaffOption } from '@/services/class-leave-form';
-import type { RoutePreview } from './actions';
 import { ImpactPanel, type ImpactState } from './impact-panel';
 import { AttachmentList } from './step-attachments';
 
-export type RouteState =
-  | { status: 'loading' }
-  | { status: 'error'; message: string }
-  | { status: 'ready'; data: RoutePreview | null };
+export type { RouteState };
 
 function Section({
   title,
@@ -59,60 +54,6 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** เส้นทางการพิจารณา — ลูกโซ่ของขั้นตอนเชื่อมด้วยเส้นประ (ลวดลายประจำระบบ) */
-export function ApprovalRoute({ state }: { state: RouteState }) {
-  if (state.status === 'loading') {
-    return (
-      <div role="status" aria-label="กำลังโหลดเส้นทางการพิจารณา" className="flex flex-col gap-2">
-        <Skeleton className="h-12" />
-        <Skeleton className="h-12" />
-      </div>
-    );
-  }
-  if (state.status === 'error') return <Notice tone="danger">{state.message}</Notice>;
-  if (!state.data) {
-    return (
-      <Notice tone="warning" title="ยังไม่ได้ตั้งค่าขั้นตอนการอนุมัติ">
-        จึงยังส่งคำร้องไม่ได้ กรุณาติดต่อเจ้าหน้าที่สำนักงานวิชาการ
-      </Notice>
-    );
-  }
-  const { steps } = state.data;
-  return (
-    <ol className="flex flex-col">
-      {steps.map((step, index) => (
-        <li key={step.order} className="flex gap-3.5">
-          <div className="flex flex-col items-center">
-            <span
-              className={cn(
-                'grid size-8 shrink-0 place-items-center rounded-full text-caption font-semibold',
-                step.state === 'consider'
-                  ? 'bg-accent-soft text-accent'
-                  : step.state === 'blocked'
-                    ? 'bg-danger-soft text-danger'
-                    : 'bg-surface-muted/60 text-muted-foreground',
-              )}
-            >
-              {index + 1}
-            </span>
-            {index < steps.length - 1 ? <span aria-hidden className="thread-y my-1 flex-1" /> : null}
-          </div>
-          <div className={cn('min-w-0 flex-1', index < steps.length - 1 && 'pb-4')}>
-            <p className="flex flex-wrap items-center gap-2 text-label font-semibold">
-              {step.name}
-              {step.state === 'skipped' ? <Badge>ข้ามขั้นตอนนี้</Badge> : null}
-              {step.state === 'blocked' ? <Badge tone="danger">ยังไม่มีผู้พิจารณา</Badge> : null}
-            </p>
-            <p className="text-caption text-muted-foreground">
-              {step.state === 'consider' ? step.approverNames.join(', ') : step.note}
-            </p>
-          </div>
-        </li>
-      ))}
-    </ol>
-  );
-}
-
 export function StepReview({
   draft,
   students,
@@ -146,7 +87,7 @@ export function StepReview({
     const name = student.classroomName ?? 'ไม่ระบุห้อง';
     rooms.set(name, (rooms.get(name) ?? 0) + 1);
   }
-  const blocked = route.status === 'ready' && (!route.data || route.data.steps.some((step) => step.state === 'blocked'));
+  const blocked = isRouteBlocked(route);
 
   return (
     <div className="flex flex-col gap-6">

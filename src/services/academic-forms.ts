@@ -460,6 +460,8 @@ export async function listDocuments(db: Db, user: CurrentUser): Promise<Document
 export interface DocumentDetail {
   item: DocumentListItem;
   values: FormValues;
+  /** เวอร์ชันของสำเนาที่ `values` มาจาก — null = ฉบับปัจจุบันของเอกสาร (อาจเป็นร่างที่กำลังแก้ไข) */
+  snapshotVersion: number | null;
   contentVersion: number;
   departmentId: string | null;
   departmentName: string | null;
@@ -479,8 +481,16 @@ export interface DocumentDetail {
 /**
  * รายละเอียดเอกสาร — เห็นได้เมื่อมีสิทธิ์ตาม Permission Matrix (เจ้าของ หัวหน้ากลุ่มสาระ สำนักงาน ผู้บริหาร)
  * หรือเป็นผู้ที่เห็นคำขออนุมัติของเอกสารนี้ได้ (ผู้พิจารณาในขั้นตอน รวมผู้พิจารณาแทน)
+ *
+ * `options.version` = ขอเนื้อหาจากสำเนาของเวอร์ชันที่ส่งแล้ว (ไม่ถูกแก้ไขหลังส่ง) — หน้าพิจารณาใช้แสดงเอกสาร
+ * ตามที่เสนอในคำขอนั้น แม้ผู้จัดทำจะแก้ไขฉบับร่างหรือส่งเวอร์ชันใหม่ไปแล้ว ถ้าไม่มีสำเนาของเวอร์ชันนั้นจะได้ฉบับปัจจุบัน
  */
-export async function getDocument(db: Db, user: CurrentUser, id: string): Promise<DocumentDetail> {
+export async function getDocument(
+  db: Db,
+  user: CurrentUser,
+  id: string,
+  options: { version?: number | null } = {},
+): Promise<DocumentDetail> {
   const row = await db.repo(Documents).byId(id);
   const def = row ? formOf(row) : null;
   if (!row || !def) throw notFound('ไม่พบเอกสาร');
@@ -505,11 +515,13 @@ export async function getDocument(db: Db, user: CurrentUser, id: string): Promis
     user.permissions.canOnRecord('documents.memos', action, context);
   const finished = row.status === 'approved' || row.status === 'rejected' || (!adapter && row.status === 'submitted');
   const latest = versions.find((version) => version.version_no === row.current_version);
-  const parsed = parseFormValues(def, row.form_data ?? {});
+  const snapshot = options.version ? versions.find((version) => version.version_no === options.version) : undefined;
+  const parsed = parseFormValues(def, (snapshot ? snapshot.form_data : row.form_data) ?? {});
   return {
     item: toListItem(row, def, owner?.display_name ?? 'ไม่ทราบชื่อ', user.id),
     // ข้อมูลที่บันทึกผ่านระบบผ่านการตรวจแล้วเสมอ — ถ้านิยามของแบบถูกเปลี่ยนภายหลังจนค่าบางช่องไม่ตรง ให้เริ่มจากค่าว่าง
     values: parsed.ok ? parsed.values : (parseFormValues(def, {}) as { ok: true; values: FormValues }).values,
+    snapshotVersion: snapshot ? snapshot.version_no : null,
     contentVersion: row.current_version,
     departmentId: row.department_id,
     departmentName: department?.name_th ?? null,

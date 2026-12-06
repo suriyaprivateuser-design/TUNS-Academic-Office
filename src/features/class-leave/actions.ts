@@ -9,7 +9,8 @@ import { getAppUrl } from '@/lib/env';
 import { validation } from '@/lib/errors';
 import { RATE_LIMITS } from '@/lib/security/rate-limit';
 import { getDb } from '@/repositories/db';
-import { previewApprovalRoute, type RoutePreviewStep } from '@/services/approvals';
+import type { RoutePreview } from '@/components/shared/approval-route';
+import { previewApprovalRoute } from '@/services/approvals';
 import {
   acknowledgeRequest,
   cancelRequest,
@@ -155,11 +156,6 @@ export async function previewImpactAction(
       })),
     };
   });
-}
-
-export interface RoutePreview {
-  workflowName: string;
-  steps: RoutePreviewStep[];
 }
 
 /** เส้นทางการพิจารณาที่คำร้องจะผ่านถ้าส่งตอนนี้ (อ่านอย่างเดียว) — null = ยังไม่ได้ตั้งค่าขั้นตอนอนุมัติ */

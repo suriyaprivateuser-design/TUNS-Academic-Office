@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, Check, CloudOff, LoaderCircle, Save, Send } from
 import { useRouter } from 'next/navigation';
 import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
+import { isRouteBlocked } from '@/components/shared/approval-route';
 import { ConfirmationDialog } from '@/components/shared/confirmation-dialog';
 import { FormStepper, type StepItem } from '@/components/shared/form-stepper';
 import { Notice } from '@/components/shared/notice';
@@ -243,8 +244,7 @@ export function ClassLeaveForm({
     setFlushRequested(true);
   };
 
-  const routeBlocked =
-    route.status === 'ready' && (!route.data || route.data.steps.some((item) => item.state === 'blocked'));
+  const routeBlocked = isRouteBlocked(route);
   const canSubmit =
     issues.length === 0 && saved !== null && !dirty && saveState === 'idle' && route.status === 'ready' && !routeBlocked;
 
