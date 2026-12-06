@@ -10,8 +10,10 @@
  *   - รายการบริการของ Academic Service Hub ... ข้อ 19 (ไม่มีการสร้าง URL ของระบบโรงเรียนขึ้นเอง)
  *   - หมวดหมู่คลังเอกสาร .................... ข้อ 17
  *   - ขั้นตอนอนุมัติตั้งต้น ................... ตัวอย่างในข้อ 12 — ติดธง "ตัวอย่าง" ต้องยืนยันกับโรงเรียนก่อนใช้จริง
+ *   - แบบฟอร์ม วก. และขั้นตอนพิจารณา ......... ช่องลงนามในแบบฟอร์มจริงของโรงเรียน (config/academic-forms)
  */
 import 'server-only';
+import { ACADEMIC_FORMS, type AcademicFormDef, type FormApprovalStepDef } from '@/config/academic-forms';
 import type { IconKey } from '@/config/icons';
 import { RESOURCE_KEYS } from '@/config/modules';
 import { ACTIONS, ACTION_LABEL, DEFAULT_PERMISSION_MATRIX, flattenMatrix } from '@/config/permissions';
@@ -143,6 +145,20 @@ const CLASS_LEAVE_STEPS: Omit<InsertOf<typeof ApprovalSteps>, 'workflow_id' | 's
   { name: 'รองผู้อำนวยการกลุ่มบริหารวิชาการพิจารณา', step_kind: 'approve', approver_type: 'role', approver_ref: 'deputy_director', on_missing: 'skip', allow_self: false, is_active: true },
   { name: 'ผู้อำนวยการโรงเรียนอนุมัติ', step_kind: 'approve', approver_type: 'role', approver_ref: 'director', on_missing: 'block', allow_self: false, is_active: true },
 ];
+
+/** แบบ วก. ที่จัดทำเป็นเอกสารในระบบ (วก.3 ใช้ระบบขอเวลาเรียน จึงไม่อยู่ในรายการนี้) */
+const DOCUMENT_FORMS = ACADEMIC_FORMS.filter((def) => !def.linked);
+
+export const formWorkflowId = (def: Pick<AcademicFormDef, 'id'>) => `wf-${def.id}-default`;
+
+const FORM_APPROVER: Record<
+  FormApprovalStepDef['approver'],
+  Pick<InsertOf<typeof ApprovalSteps>, 'approver_type' | 'approver_ref'>
+> = {
+  department_head: { approver_type: 'requester_department_head', approver_ref: null },
+  deputy_director: { approver_type: 'role', approver_ref: 'deputy_director' },
+  director: { approver_type: 'role', approver_ref: 'director' },
+};
 
 export interface ProvisionSummary {
   /** จำนวนแถวที่เพิ่มในแต่ละตาราง (ตารางที่ครบอยู่แล้วไม่ปรากฏ) */
@@ -312,6 +328,16 @@ export async function provisionReferenceData(db: Db, actorId: string | null): Pr
         sort_order: 1,
         is_active: true,
       },
+      ...DOCUMENT_FORMS.map((def) => ({
+        id: def.id,
+        name_th: `${def.code} ${def.title}`,
+        module_code: def.id.toUpperCase(),
+        description: def.summary,
+        default_workflow_id: def.approval.length > 0 ? formWorkflowId(def) : null,
+        requires_approval: def.approval.length > 0,
+        sort_order: 10 + def.no,
+        is_active: true,
+      })),
     ],
     summary,
   );
@@ -332,6 +358,17 @@ export async function provisionReferenceData(db: Db, actorId: string | null): Pr
         is_active: true,
         is_demo: true,
       },
+      ...DOCUMENT_FORMS.filter((def) => def.approval.length > 0).map((def) => ({
+        id: formWorkflowId(def),
+        code: `${def.id}_default`,
+        name: `การพิจารณา ${def.code} ${def.title}`,
+        subject_type: def.id,
+        description: `ขั้นตอนตามช่องลงนามในแบบ ${def.code} ของโรงเรียน ปรับได้เมื่อกระบวนการจริงเปลี่ยน`,
+        workflow_version: 1,
+        is_default: true,
+        is_active: true,
+        is_demo: false,
+      })),
     ],
     summary,
   );
@@ -339,12 +376,28 @@ export async function provisionReferenceData(db: Db, actorId: string | null): Pr
     db,
     uow,
     ApprovalSteps,
-    CLASS_LEAVE_STEPS.map((step, index) => ({
-      ...step,
-      id: `${CLASS_LEAVE_WORKFLOW_ID}-step-${index + 1}`,
-      workflow_id: CLASS_LEAVE_WORKFLOW_ID,
-      step_order: index + 1,
-    })),
+    [
+      ...CLASS_LEAVE_STEPS.map((step, index) => ({
+        ...step,
+        id: `${CLASS_LEAVE_WORKFLOW_ID}-step-${index + 1}`,
+        workflow_id: CLASS_LEAVE_WORKFLOW_ID,
+        step_order: index + 1,
+      })),
+      ...DOCUMENT_FORMS.flatMap((def) =>
+        def.approval.map((step, index) => ({
+          id: `${formWorkflowId(def)}-step-${index + 1}`,
+          workflow_id: formWorkflowId(def),
+          step_order: index + 1,
+          name: step.name,
+          step_kind: step.kind,
+          ...FORM_APPROVER[step.approver],
+          // ขั้นสุดท้ายต้องมีผู้พิจารณาเสมอ ขั้นก่อนหน้าข้ามได้เมื่อยังไม่มีผู้ดำรงตำแหน่งในระบบ (บันทึกเหตุผลไว้)
+          on_missing: index === def.approval.length - 1 ? ('block' as const) : ('skip' as const),
+          allow_self: false,
+          is_active: true,
+        })),
+      ),
+    ],
     summary,
   );
   await putSetting(db, uow, {
