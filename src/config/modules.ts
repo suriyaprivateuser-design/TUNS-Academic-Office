@@ -575,9 +575,11 @@ export const SUBSYSTEMS = [
     path: '/library',
     icon: 'library',
     phase: 2,
-    status: 'not_started',
-    released: false,
-    note: '',
+    status: 'implemented',
+    released: true,
+    note:
+      'Document Explorer: โครงสร้างโฟลเดอร์ ค้นหา ตัวกรอง 5 แบบ มุมมองการ์ด/รายการ ตัวอย่าง PDF และรูปภาพ ประวัติเวอร์ชัน รายการโปรด อัปโหลดหลายไฟล์ และจัดเก็บถาวร — ' +
+      'ยังไม่มีหน้าจอแก้ไขข้อมูลเอกสาร ปักหมุด และนำเอกสารที่จัดเก็บถาวรกลับมาแสดง · ปุ่มเปิดใน Google Drive แสดงเมื่อเชื่อมต่อ Google Drive จริงเท่านั้น',
   },
   {
     id: '07.2',

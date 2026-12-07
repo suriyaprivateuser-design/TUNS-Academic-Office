@@ -140,6 +140,8 @@ const DEPARTMENT_HEAD: RoleGrants = merge(TEACHER, {
   'meetings.minutes': grant('department', 'view', 'create', 'edit'),
   'personnel.responsibilities': grant('department', 'view'),
   'personnel.coordination': grant('department', 'view', 'create', 'edit'),
+  // หัวหน้ากลุ่มสาระฯ นำเอกสารของกลุ่มสาระตนเองเข้าคลังเอกสารกลางได้
+  'knowledge.library': grant('department', 'create', 'edit'),
   'knowledge.announcements': grant('department', 'create', 'edit'),
   'intelligence.reports': grant('department', 'view', 'export'),
 });

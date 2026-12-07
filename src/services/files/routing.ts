@@ -321,6 +321,8 @@ export class FileRoutingService {
         ? null
         : (siblings.find(
             (other) =>
+              // ไฟล์ที่จัดเก็บถาวรแล้วไม่นับ: เอกสารนั้นไม่ได้ใช้งานอยู่ การนำเนื้อหาเดิมเข้ามาใหม่จึงไม่ใช่การนำเข้าซ้ำ
+              other.status !== 'archived' &&
               other.checksum === item.sha256 &&
               other.module_code === row.module_code &&
               (other.record_id ?? '') === (row.record_id ?? '') &&

@@ -110,7 +110,8 @@ export async function globalSearch(
         id: file.id,
         title: file.title,
         subtitle: [file.categoryName, file.storedFilename].filter(Boolean).join(' · '),
-        href: `/library?file=${file.id}`,
+        // อ้างด้วยรหัสเอกสาร (คงเดิมทุกเวอร์ชัน) ลิงก์จึงยังเปิดได้หลังมีการอัปโหลดเวอร์ชันใหม่
+        href: `/library?doc=${encodeURIComponent(file.documentId)}`,
         icon: 'library',
         external: false,
       }));

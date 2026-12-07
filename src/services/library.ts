@@ -14,6 +14,7 @@ import { DocumentCategories, LibraryFavorites, LibraryFiles } from '@/schemas/da
 import { Departments, Users } from '@/schemas/database/master';
 import { FileRegistry, FolderRegistry } from '@/schemas/database/system';
 import type { RowOf } from '@/schemas/database/types';
+import { LIBRARY_EXTENSIONS, libraryUploadSchema, type LibraryUploadInput } from '@/schemas/forms/library';
 import { canReadFile, isInlinePreviewable } from './files/access';
 import { ROOT_KEY } from './files/paths';
 import { FileRoutingService, MODULE_RESOURCE, type BeginUploadResult, type FileRow } from './files/routing';
@@ -30,6 +31,10 @@ export interface FolderNode {
   /** true = ผู้ใช้เปิดดูไฟล์ในโฟลเดอร์นี้ได้ (false = แสดงเพื่อนำทางไปยังโฟลเดอร์ลูกเท่านั้น) */
   accessible: boolean;
   fileCount: number;
+  /** หมวดหมู่ของคลังเอกสารที่โฟลเดอร์นี้เป็นที่เก็บ (null = ไม่ใช่โฟลเดอร์ของหมวดหมู่) */
+  categoryId: string | null;
+  /** ลิงก์เปิดโฟลเดอร์ใน Google Drive — มีเฉพาะผู้ดูแลคลัง และเฉพาะเมื่อไฟล์อยู่ใน Google Drive จริง */
+  driveUrl: string | null;
 }
 
 export interface ExplorerFile {
@@ -46,7 +51,9 @@ export interface ExplorerFile {
   moduleCode: string;
   categoryId: string | null;
   categoryName: string | null;
+  departmentId: string | null;
   departmentName: string | null;
+  accessLevel: FileAccessLevel;
   academicYear: string | null;
   semester: string | null;
   uploadedByName: string;
@@ -59,7 +66,14 @@ export interface ExplorerFile {
   /** รหัสรายการในคลัง (null = ไฟล์ของ Module อื่นที่แสดงใน Explorer) */
   libraryId: string | null;
   libraryVersion: number | null;
+  /** อัปโหลดเวอร์ชันใหม่ได้ (ผู้นำเข้าเอกสาร หรือผู้ดูแลคลัง) */
   canManage: boolean;
+  /** จัดเก็บถาวรได้ (ผู้นำเข้าเอกสาร หรือผู้มีสิทธิ์จัดเก็บถาวร) */
+  canArchive: boolean;
+  /** ลิงก์เปิดไฟล์ใน Google Drive — มีเฉพาะผู้ดูแลคลัง และเฉพาะเมื่อไฟล์อยู่ใน Google Drive จริง */
+  driveUrl: string | null;
+  /** หน้าของ record ต้นทาง สำหรับไฟล์ของ Module อื่น (เช่น คำร้องขอเวลาเรียนที่ไฟล์นี้แนบอยู่) */
+  recordHref: string | null;
 }
 
 export interface ExplorerData {
@@ -70,7 +84,21 @@ export interface ExplorerData {
   departments: { id: string; name: string }[];
   academicYears: string[];
   canUpload: boolean;
+  /** กลุ่มสาระที่ผู้ใช้ระบุเป็นเจ้าของเอกสารได้เมื่ออัปโหลด */
+  uploadDepartments: { id: string; name: string }[];
+  /** true = ผู้ใช้นำเข้าได้เฉพาะในนามกลุ่มสาระของตน จึงต้องระบุกลุ่มสาระทุกครั้ง */
+  uploadDepartmentRequired: boolean;
   storage: 'google-drive' | 'local';
+}
+
+/** รหัสหมวดหมู่ที่อยู่ท้าย folder_key ของโฟลเดอร์หมวดหมู่ในคลัง เช่น `…/cat:manual` */
+function categoryCodeOf(folderKey: string | null | undefined): string | null {
+  return /(?:^|\/)cat:([^/]+)$/.exec(folderKey ?? '')?.[1] ?? null;
+}
+
+/** หน้าของ record ต้นทางของไฟล์ที่ไม่ได้อยู่ในคลัง — เฉพาะ Module ที่เปิดใช้แล้ว */
+function recordHrefOf(file: FileRow): string | null {
+  return file.module_code === 'CL' && file.record_id ? `/class-leave/${file.record_id}` : null;
 }
 
 function canSeeFolder(user: CurrentUser, folder: FolderRow): boolean {
@@ -111,9 +139,13 @@ export async function getExplorer(db: Db, user: CurrentUser, drive: DriveAdapter
   const nameById = new Map(users.map((u) => [u.id, u.display_name]));
   const departmentName = new Map(departments.map((d) => [d.id, d.name_th]));
   const categoryName = new Map(categories.map((c) => [c.id, c.name_th]));
+  const categoryIdByCode = new Map(categories.map((c) => [c.code, c.id]));
   const libraryByDocument = new Map(library.map((entry) => [entry.document_id, entry]));
   const favoriteIds = new Set(favorites.map((f) => f.library_file_id));
   const canManageLibrary = user.permissions.can('knowledge.library', 'manage');
+  const canArchiveLibrary = user.permissions.can('knowledge.library', 'archive');
+  // ไฟล์ใน Drive ไม่ได้แชร์ให้ผู้ใช้ทั่วไป ลิงก์ตรงจึงให้เฉพาะผู้ดูแลคลัง ซึ่งเป็นผู้ที่เข้า Drive ของระบบได้
+  const linkToDrive = drive.kind === 'google-drive' && canManageLibrary;
 
   const visibleFiles: ExplorerFile[] = [];
   for (const file of files) {
@@ -135,7 +167,9 @@ export async function getExplorer(db: Db, user: CurrentUser, drive: DriveAdapter
       moduleCode: file.module_code,
       categoryId: entry?.category_id ?? null,
       categoryName: entry ? (categoryName.get(entry.category_id) ?? null) : null,
+      departmentId: file.department_id,
       departmentName: file.department_id ? (departmentName.get(file.department_id) ?? null) : null,
+      accessLevel: file.access_level,
       academicYear: entry?.academic_year ?? file.academic_year,
       semester: entry?.semester ?? file.semester,
       uploadedByName: nameById.get(file.uploaded_by) ?? 'ไม่ทราบชื่อ',
@@ -148,6 +182,12 @@ export async function getExplorer(db: Db, user: CurrentUser, drive: DriveAdapter
       libraryId: entry?.id ?? null,
       libraryVersion: entry?.version ?? null,
       canManage: entry !== null && (canManageLibrary || entry.owner_id === user.id),
+      canArchive: entry !== null && (canArchiveLibrary || entry.owner_id === user.id),
+      driveUrl:
+        linkToDrive && file.drive_file_id
+          ? `https://drive.google.com/file/d/${encodeURIComponent(file.drive_file_id)}/view`
+          : null,
+      recordHref: entry ? null : recordHrefOf(file),
     });
   }
   visibleFiles.sort((a, b) => Number(b.isPinned) - Number(a.isPinned) || b.uploadedAt.localeCompare(a.uploadedAt));
@@ -170,6 +210,13 @@ export async function getExplorer(db: Db, user: CurrentUser, drive: DriveAdapter
     }
   }
   const root = folders.find((folder) => folder.folder_key === ROOT_KEY) ?? null;
+  const canUpload = user.permissions.can('knowledge.library', 'create');
+  const uploadDepartments = canUpload
+    ? departments
+        .filter((d) => d.status === 'active' && canOwnFor(user, d.id))
+        .sort((a, b) => a.sort_order - b.sort_order)
+        .map((d) => ({ id: d.id, name: d.name_th }))
+    : [];
   return {
     rootId: root?.id ?? null,
     folders: folders
@@ -181,6 +228,11 @@ export async function getExplorer(db: Db, user: CurrentUser, drive: DriveAdapter
         type: folder.folder_type,
         accessible: accessible.has(folder.id),
         fileCount: counts.get(folder.id) ?? 0,
+        categoryId: categoryIdByCode.get(categoryCodeOf(folder.folder_key) ?? '') ?? null,
+        driveUrl:
+          linkToDrive && folder.drive_folder_id
+            ? `https://drive.google.com/drive/folders/${encodeURIComponent(folder.drive_folder_id)}`
+            : null,
       }))
       .sort((a, b) => a.name.localeCompare(b.name, 'th', { numeric: true })),
     files: visibleFiles,
@@ -195,24 +247,27 @@ export async function getExplorer(db: Db, user: CurrentUser, drive: DriveAdapter
     academicYears: Array.from(
       new Set(visibleFiles.map((file) => file.academicYear).filter((y): y is string => !!y)),
     ).sort((a, b) => b.localeCompare(a)),
-    canUpload: user.permissions.can('knowledge.library', 'create'),
+    canUpload,
+    uploadDepartments,
+    uploadDepartmentRequired: mustNameDepartment(user, uploadDepartments.length),
     storage: drive.kind === 'google-drive' ? 'google-drive' : 'local',
   };
 }
 
-export const libraryUploadSchema = z.object({
-  filename: z.string().min(1).max(255),
-  size: z.number().int().positive(),
-  title: z.string().trim().min(2, 'กรุณาระบุชื่อเอกสาร').max(200),
-  description: z.string().trim().max(500),
-  categoryId: z.string().min(1, 'กรุณาเลือกหมวดหมู่').max(64),
-  accessLevel: z.enum(['staff', 'department', 'restricted']),
-  departmentId: z.string().max(64).nullable(),
-  /** ระบุเมื่ออัปโหลด “เวอร์ชันใหม่” ของเอกสารเดิม */
-  libraryId: z.string().max(64).nullable(),
-});
+/** ผู้ใช้นำเข้าเอกสารในนามกลุ่มสาระนี้ได้หรือไม่ (หัวหน้ากลุ่มสาระ = เฉพาะกลุ่มของตน) */
+function canOwnFor(user: CurrentUser, departmentId: string): boolean {
+  return user.permissions.canOnRecord('knowledge.library', 'create', { departmentId });
+}
 
-export type LibraryUploadInput = z.infer<typeof libraryUploadSchema>;
+/**
+ * ผู้ที่นำเข้าได้เฉพาะในขอบเขตกลุ่มสาระของตน (ไม่ได้ดูแลทั้งคลัง) ต้องระบุกลุ่มสาระเจ้าของเอกสารทุกครั้ง
+ * เพื่อให้เอกสารทุกฉบับของกลุ่มสาระค้นและตรวจสอบย้อนหลังได้ตามกลุ่มสาระ
+ */
+function mustNameDepartment(user: CurrentUser, ownableDepartments: number): boolean {
+  return ownableDepartments > 0 && !user.permissions.canAll('knowledge.library', 'create');
+}
+
+export { LIBRARY_EXTENSIONS, libraryUploadSchema, type LibraryUploadInput };
 
 function parseUpload(input: unknown): LibraryUploadInput {
   const parsed = libraryUploadSchema.safeParse(input);
@@ -233,10 +288,11 @@ export async function beginLibraryUpload(
   origin: string,
 ): Promise<BeginUploadResult> {
   const data = parseUpload(input);
-  const category = await db.repo(DocumentCategories).byId(data.categoryId);
-  if (!category?.is_active) throw validation('ไม่พบหมวดหมู่ที่เลือก', { categoryId: 'ไม่พบหมวดหมู่ที่เลือก' });
 
   let documentId: string | null = null;
+  let categoryId = data.categoryId;
+  let accessLevel: LibraryUploadInput['accessLevel'] = data.accessLevel;
+  let ownerDepartmentId = data.departmentId;
   if (data.libraryId) {
     const entry = await db.repo(LibraryFiles).byId(data.libraryId);
     if (!entry || entry.status !== 'active') throw notFound('ไม่พบเอกสารเดิม');
@@ -244,24 +300,49 @@ export async function beginLibraryUpload(
       throw forbidden('คุณไม่มีสิทธิ์อัปโหลดเวอร์ชันใหม่ของเอกสารนี้');
     }
     documentId = entry.document_id;
+    // เวอร์ชันใหม่อยู่ในหมวดและระดับการเข้าถึงเดิมของเอกสารเสมอ ไม่รับค่าจากคำขอ
+    categoryId = entry.category_id;
+    accessLevel = entry.access_level;
+    ownerDepartmentId = entry.department_id;
   } else {
     user.permissions.assertCan('knowledge.library', 'create');
+    if (accessLevel === 'department' && !ownerDepartmentId) {
+      throw validation('กรุณาเลือกกลุ่มสาระ', { departmentId: 'กรุณาเลือกกลุ่มสาระ' });
+    }
+    if (ownerDepartmentId) {
+      const department = await db.repo(Departments).byId(ownerDepartmentId);
+      if (department?.status !== 'active') {
+        throw validation('ไม่พบกลุ่มสาระที่เลือก', { departmentId: 'ไม่พบกลุ่มสาระที่เลือก' });
+      }
+      if (!canOwnFor(user, ownerDepartmentId)) {
+        throw forbidden('คุณนำเข้าเอกสารในนามกลุ่มสาระนี้ไม่ได้');
+      }
+    } else {
+      const ownable = await db.repo(Departments).filter((d) => d.status === 'active' && canOwnFor(user, d.id));
+      if (mustNameDepartment(user, ownable.length)) {
+        throw validation('กรุณาเลือกกลุ่มสาระเจ้าของเอกสาร', { departmentId: 'กรุณาเลือกกลุ่มสาระเจ้าของเอกสาร' });
+      }
+    }
   }
-  if (data.accessLevel === 'department' && !data.departmentId) {
-    throw validation('กรุณาเลือกกลุ่มสาระ', { departmentId: 'กรุณาเลือกกลุ่มสาระ' });
-  }
+  const category = await db.repo(DocumentCategories).byId(categoryId);
+  if (!category?.is_active) throw validation('ไม่พบหมวดหมู่ที่เลือก', { categoryId: 'ไม่พบหมวดหมู่ที่เลือก' });
+
   const term = await getCurrentTerm(db);
   if (!term) throw validation('ยังไม่ได้ตั้งค่าปีการศึกษาปัจจุบัน กรุณาติดต่อผู้ดูแลระบบ');
 
   const sequenceKey = `LIB-${term.year}`;
   let referenceId = '{{seq:lib:4}}';
+  let academicYear = term.year;
   if (documentId) {
-    // เวอร์ชันใหม่ใช้เลขอ้างอิงเดิมของเอกสาร
+    // เวอร์ชันใหม่ใช้ปีและเลขอ้างอิงเดิมของเอกสาร
     const previous = await db
       .repo(FileRegistry)
       .find((file) => file.document_id === documentId && file.status !== 'void');
-    const match = /^TUNS-LIB-\d{4}-(.+)-v\d{2}\./.exec(previous?.stored_filename ?? '');
-    if (match?.[1]) referenceId = match[1];
+    const match = /^TUNS-LIB-(\d{4})-(.+)-v\d{2}\./.exec(previous?.stored_filename ?? '');
+    if (match?.[1] && match[2]) {
+      academicYear = match[1];
+      referenceId = match[2];
+    }
   }
   return new FileRoutingService(db, drive).begin(
     user.id,
@@ -269,7 +350,7 @@ export async function beginLibraryUpload(
       route: {
         moduleCode: 'LIB',
         documentType: 'library',
-        academicYear: term.year,
+        academicYear,
         semester: term.semester,
         category: { key: category.code, name: category.folder_name },
       },
@@ -277,18 +358,30 @@ export async function beginLibraryUpload(
       size: data.size,
       title: data.title,
       documentId,
-      departmentId: data.departmentId,
-      accessLevel: data.accessLevel as FileAccessLevel,
+      departmentId: ownerDepartmentId,
+      accessLevel: accessLevel as FileAccessLevel,
       referenceId,
       sequence: referenceId.includes('{{seq:') ? { name: 'lib', key: sequenceKey } : undefined,
       // SVG ต้องผ่านการตรวจที่ Server จึงไม่รับผ่านช่องทางนี้
-      policy: { allowedExtensions: ['pdf', 'docx', 'xlsx', 'pptx', 'jpg', 'jpeg', 'png'] },
+      policy: { allowedExtensions: [...LIBRARY_EXTENSIONS] },
     },
     origin,
   );
 }
 
-/** ยืนยันการอัปโหลดและลงทะเบียนเอกสารในคลัง — ถึงขั้นนี้จึงถือว่า “อัปโหลดสำเร็จ” */
+/** ผู้ใช้ยกเลิกการอัปโหลดที่ยังไม่เสร็จ (เฉพาะรายการของตนเอง) */
+export async function cancelLibraryUpload(db: Db, drive: DriveAdapter, user: CurrentUser, fileId: string) {
+  await new FileRoutingService(db, drive).cancel(user.id, fileId);
+}
+
+const completeSchema = z.object({ description: z.string().trim().max(500).optional() });
+
+/**
+ * ยืนยันการอัปโหลดและลงทะเบียนเอกสารในคลัง — ถึงขั้นนี้จึงถือว่า “อัปโหลดสำเร็จ”
+ *
+ * หมวดหมู่ ระดับการเข้าถึง กลุ่มสาระ และชื่อเอกสาร ใช้ค่าที่ตรวจและบันทึกไว้ตอนเริ่มอัปโหลด (แถวของไฟล์และโฟลเดอร์ปลายทาง)
+ * ไม่รับจากคำขอนี้อีก — คำขอยืนยันจึงเปลี่ยนสิ่งที่ตรวจสิทธิ์ไปแล้วไม่ได้
+ */
 export async function completeLibraryUpload(
   db: Db,
   drive: DriveAdapter,
@@ -296,34 +389,49 @@ export async function completeLibraryUpload(
   fileId: string,
   input: unknown,
 ): Promise<{ libraryId: string; duplicateOf: string | null; version: number }> {
-  const data = parseUpload(input);
+  const details = completeSchema.safeParse(input);
+  if (!details.success) throw validation('คำอธิบายยาวเกิน 500 ตัวอักษร', { description: 'ยาวเกิน 500 ตัวอักษร' });
+  const description = details.data.description || null;
+
   const { file, duplicateOf } = await new FileRoutingService(db, drive).complete(user.id, fileId);
+  if (file.module_code !== 'LIB') throw notFound('ไม่พบรายการอัปโหลด');
+  const title = file.title ?? file.original_filename;
   const repo = db.repo(LibraryFiles);
   const existing = await repo.find((entry) => entry.document_id === file.document_id);
-  const term = await getCurrentTerm(db);
   const uow = db.unitOfWork({ action: 'library.register', actorId: user.id, idempotencyKey: fileId });
   let libraryId: string;
   if (existing) {
     libraryId = existing.id;
+    // เรียกซ้ำหลังลงทะเบียนแล้ว (เช่น เครือข่ายส่งซ้ำ) ไม่ต้องเขียนอะไรอีก
+    if (existing.current_file_id === file.id) {
+      return { libraryId, duplicateOf, version: file.file_version };
+    }
     uow.add(
       repo.update(existing.id, {
         current_file_id: file.id,
         current_version: file.file_version,
-        title: data.title,
-        description: data.description || null,
+        title,
+        description,
       }),
     );
   } else {
+    // หมวดหมู่ = หมวดของโฟลเดอร์ปลายทางที่ระบบเลือกไว้ตอนเริ่มอัปโหลด
+    const folder = file.folder_id ? await db.repo(FolderRegistry).byId(file.folder_id) : null;
+    const categoryCode = categoryCodeOf(folder?.folder_key);
+    const category = categoryCode
+      ? await db.repo(DocumentCategories).find((row) => row.code === categoryCode)
+      : null;
+    if (!category) throw notFound('ไม่พบหมวดหมู่ของเอกสารนี้');
     const created = repo.insert({
       document_id: file.document_id,
       current_file_id: file.id,
-      title: data.title,
-      description: data.description || null,
-      category_id: data.categoryId,
-      academic_year: term?.year ?? null,
-      semester: term?.semester ?? null,
-      department_id: data.departmentId,
-      access_level: data.accessLevel,
+      title,
+      description,
+      category_id: category.id,
+      academic_year: file.academic_year,
+      semester: file.semester,
+      department_id: file.department_id,
+      access_level: file.access_level === 'record' ? 'restricted' : file.access_level,
       owner_id: user.id,
       is_pinned: false,
       current_version: file.file_version,
@@ -338,7 +446,7 @@ export async function completeLibraryUpload(
     resource: 'knowledge.library',
     entityType: 'library_file',
     entityId: libraryId,
-    summary: `${existing ? 'เพิ่มเวอร์ชันใหม่ของ' : 'นำเข้า'}เอกสาร “${data.title}” (${file.stored_filename})`,
+    summary: `${existing ? 'เพิ่มเวอร์ชันใหม่ของ' : 'นำเข้า'}เอกสาร “${title}” (${file.stored_filename})`,
   });
   await uow.commit();
   return { libraryId, duplicateOf, version: file.file_version };
@@ -366,18 +474,23 @@ export async function setLibraryFavorite(db: Db, user: CurrentUser, libraryId: s
   await uow.commit();
 }
 
-/** จัดเก็บถาวร: ซ่อนจากคลัง ไฟล์ใน Google Drive ยังอยู่ครบ (ระบบไม่ลบไฟล์) */
+/**
+ * จัดเก็บถาวร: ซ่อนจากคลัง ไฟล์ใน Google Drive ยังอยู่ครบ (ระบบไม่ลบไฟล์)
+ *
+ * ไฟล์ทุกเวอร์ชันของเอกสารถูกทำเครื่องหมายจัดเก็บถาวรใน File Registry ไปพร้อมกัน เพื่อให้ลิงก์ตรงของไฟล์
+ * ที่เคยส่งต่อกันไว้ใช้ไม่ได้อีก (ดู `canReadFile`) — เหลือเพียงผู้นำเข้าและผู้ดูแลคลังที่ยังเปิดได้
+ */
 export async function archiveLibraryFile(db: Db, user: CurrentUser, libraryId: string, expectedVersion: number) {
   const { entry } = await loadEntry(db, user, libraryId);
   if (!user.permissions.can('knowledge.library', 'archive') && entry.owner_id !== user.id) throw forbidden();
-  const uow = db.unitOfWork({ action: 'library.archive', actorId: user.id });
-  uow.add(
-    db.repo(LibraryFiles).update(
-      libraryId,
-      { status: 'archived', archived_at: uow.now, archived_by: user.id },
-      expectedVersion,
-    ),
+  const files = db.repo(FileRegistry);
+  const versions = await files.filter(
+    (row) => row.document_id === entry.document_id && row.status !== 'void' && row.status !== 'archived',
   );
+  const uow = db.unitOfWork({ action: 'library.archive', actorId: user.id });
+  const archived = { status: 'archived', archived_at: uow.now, archived_by: user.id } as const;
+  uow.add(db.repo(LibraryFiles).update(libraryId, archived, expectedVersion));
+  for (const row of versions) uow.add(files.update(row.id, archived));
   uow.audit({
     action: 'library.archive',
     category: 'archive',
