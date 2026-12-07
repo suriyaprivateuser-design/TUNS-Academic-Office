@@ -1,4 +1,10 @@
-Copyright 2018 The Sarabun Project Authors (https://github.com/cadsondemak/Sarabun)
+TH SarabunPSK (Regular, Bold) - Version 2.0, 2016
+Copyright (c) 2006-2016 by Department of Intellectual Property (DIP), Ministry of Commerce and Software Industry Promotion Agency (Public Organization) (SIPA). All rights reserved.
+
+Created by Suppakit Chalermlarp (suppakit@outlook.com)
+PSK is a trademark of Suppakit Chalermlarp.
+
+The licence below is the text embedded in the font files themselves (name table, ID 13).
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

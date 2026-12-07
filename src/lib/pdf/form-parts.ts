@@ -1,11 +1,13 @@
 /**
- * ส่วนประกอบที่แบบฟอร์ม วก. ใช้ร่วมกัน: ช่องวันที่ บันทึกผลการพิจารณา และตารางบันทึกการพิจารณาในระบบ
+ * ส่วนประกอบที่เอกสารตามแบบ วก. ใช้ร่วมกัน: ข้อมูลของผู้ลงนาม ใบต่อ และตารางบันทึกการพิจารณาในระบบ
  *
- * ข้อ 40: ไม่มีลายมือชื่อในเอกสาร — ผลการพิจารณาพิมพ์เป็น “บันทึกในระบบ” พร้อมวันเวลาเสมอ
+ * ข้อ 40: ไม่มีลายมือชื่อในเอกสาร — เส้นลงชื่อเว้นว่างให้ลงนามจริงหลังพิมพ์
+ * ผลการพิจารณาที่บันทึกในระบบแสดงในหน้า “ข้อมูลประกอบ” ท้ายเอกสาร พร้อมวันเวลาและผู้บันทึก
  */
 import 'server-only';
-import { formatThaiDateTime, thaiDateParts } from '@/lib/utils/thai-date';
-import type { Inline, PdfBuilder } from './builder';
+import { formatThaiDateShort, formatThaiDateTime } from '@/lib/utils/thai-date';
+import { MUTED, type PdfBuilder } from './builder';
+import type { Overflow } from './form-sheet';
 
 /** ชื่อใต้เส้นลงชื่อและผลการพิจารณาของหนึ่งช่องลงนาม (ที่มา: services/form-signers) */
 export interface PdfSigner {
@@ -26,50 +28,58 @@ export interface PdfApprovalEntry {
   comment: string | null;
 }
 
-export const MUTED = '#5C4A3D';
-
 /** ช่องว่างไม่ตัดคำ: วันที่ เวลา และรหัส ต้องไม่ถูกตัดกลาง */
 export const nowrap = (text: string) => text.replace(/ /g, ' ');
 
 /** เวลาตามแบบราชการ: 08:30 → 08.30 */
 export const thaiClock = (time: string | null | undefined) => (time ? time.replace(':', '.') : '');
 
-/** ช่องวันที่ของแบบ: “วันที่ … เดือน … พ.ศ. …” หรือ “วัน…ที่ … เดือน … พ.ศ. …” (weekday) */
-export function dateFields(date: string | null | undefined, options: { weekday?: boolean } = {}): Inline[] {
-  const parts = thaiDateParts(date);
-  const rest: Inline[] = [
-    { value: parts?.day, min: 24 },
-    'เดือน',
-    { value: parts?.month, min: 62 },
-    'พ.ศ.',
-    { value: parts?.year, min: 34 },
-  ];
-  return options.weekday ? ['วัน', { value: parts?.weekday, min: 46 }, 'ที่', ...rest] : ['วันที่', ...rest];
+export interface SlashDate {
+  day: string;
+  month: string;
+  year: string;
 }
 
-/** บันทึกผลการพิจารณาใต้ช่องลงชื่อ — บอกชัดว่าเป็นข้อมูลจากระบบ ไม่ใช่การลงนาม */
-export function decisionNote(pdf: PdfBuilder, signer: PdfSigner): void {
-  if (!signer.decidedAt) return;
-  const result =
-    signer.decision === 'approved' ? 'ผ่านการพิจารณา' : signer.decision === 'rejected' ? 'ไม่อนุญาต' : 'ส่งกลับแก้ไข';
-  pdf.space(3);
-  pdf.text(
-    `บันทึกในระบบ: ${result} ${nowrap(formatThaiDateTime(signer.decidedAt))}` +
-      (signer.actingName ? ` โดย ${signer.actingName} (พิจารณาแทน)` : ''),
-    { size: 8.5, color: MUTED, align: 'center' },
-  );
+const NO_DATE: SlashDate = { day: '', month: '', year: '' };
+
+/**
+ * วันที่พิจารณาของผู้ลงนาม สำหรับช่อง “……/……/……” ใต้ชื่อ (เช่น 24 / พ.ย. / 2569)
+ * มีค่าเมื่อบันทึกผลอนุญาตหรือไม่อนุญาตในระบบแล้วเท่านั้น — เอกสารที่ยังไม่พิจารณาหรือถูกส่งกลับ เว้นว่างให้เขียนเอง
+ */
+export function signedDate(signer: PdfSigner): SlashDate {
+  if (!signer.decidedAt || (signer.decision !== 'approved' && signer.decision !== 'rejected')) return NO_DATE;
+  const [day = '', month = '', year = ''] = formatThaiDateShort(signer.decidedAt).split(' ');
+  return { day, month, year };
+}
+
+/** “ใบต่อ”: ข้อความที่ยาวเกินช่องบรรทัดเดียวของแบบ พิมพ์เต็มต่อท้ายเอกสาร (ในแบบพิมพ์ตัดท้ายด้วย “…”) */
+export function continuationSheet(pdf: PdfBuilder, code: string, overflow: readonly Overflow[]): void {
+  if (overflow.length === 0) return;
+  pdf.newPage({ landscape: false });
+  pdf.tag(`ใบต่อ ${code}`);
+  pdf.text('ใบต่อ', { size: 18, bold: true, align: 'center' });
+  pdf.text('ข้อความที่ยาวเกินช่องของแบบ (ในแบบพิมพ์ย่อและลงท้ายด้วย “…”) พิมพ์เต็มไว้ในหน้านี้', {
+    size: 12,
+    color: MUTED,
+    align: 'center',
+    after: 10,
+  });
+  for (const item of overflow) {
+    pdf.heading(item.label || 'ข้อความ', 16);
+    pdf.paragraphs(item.text, { indent: 18, after: 6 });
+  }
 }
 
 /** ตาราง “บันทึกการพิจารณาในระบบ” ท้ายเอกสาร (null = ยังไม่ได้ส่งเสนอ) */
 export function approvalRecord(pdf: PdfBuilder, approvals: readonly PdfApprovalEntry[] | null): void {
   pdf.heading('บันทึกการพิจารณาในระบบ');
   pdf.text('บันทึกจากบัญชีผู้ใช้ที่ยืนยันตัวตนในระบบ ไม่ใช่ลายมือชื่อ และไม่ใช่การลงนามอิเล็กทรอนิกส์ตามกฎหมาย', {
-    size: 9.5,
+    size: 12,
     color: MUTED,
     after: 4,
   });
   if (approvals === null) {
-    pdf.text('ยังไม่ได้ส่งเสนออนุมัติ', { size: 10.5, color: MUTED });
+    pdf.text('ยังไม่ได้ส่งเสนออนุมัติ', { size: 14, color: MUTED });
     return;
   }
   pdf.table(

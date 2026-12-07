@@ -1,9 +1,13 @@
 /**
- * ส่วนที่ตัวจัดหน้าของแบบ วก. ใช้ร่วมกัน: ข้อมูลของเอกสาร ตัวอ่านค่า หัว “บันทึกข้อความ” และช่องลงนาม
+ * ส่วนที่ตัวจัดหน้าของแบบ วก. ใช้ร่วมกัน: ข้อมูลของเอกสาร และตัวอ่านค่าที่กรอก
+ *
+ * ตัวจัดหน้าของแต่ละแบบ (wk01.ts … wk13.ts) วางข้อความ เส้นประ ช่องทำเครื่องหมาย และเส้นตาราง
+ * ตามพิกัดที่ถอดจากไฟล์ต้นฉบับของโรงเรียน แล้วพิมพ์ค่าที่กรอกทับบนเส้นประของช่องนั้น (ดู form-sheet.ts)
  *
  * ข้อ 40
  *   - ไม่มีชื่อบุคคลในโค้ด: ชื่อใต้เส้นลงชื่อมาจากค่าที่ผู้จัดทำกรอก หรือจากฐานข้อมูล (services/form-signers)
- *   - ไม่วาดตราครุฑ/ตราโรงเรียน: แบบ “บันทึกข้อความ” เว้นพื้นที่ตราไว้ว่าง
+ *     ไม่ทราบชื่อ = วงเล็บกับเส้นประให้เขียนเอง
+ *   - ตราครุฑ/ตราโรงเรียนมาจากไฟล์ใน assets/emblems เท่านั้น
  *   - ไม่มีลายมือชื่อ: เส้นลงชื่อเว้นไว้ให้ลงนามจริงหลังพิมพ์
  */
 import 'server-only';
@@ -11,25 +15,24 @@ import {
   formFields,
   optionLabel,
   type AcademicFormDef,
-  type FormOption,
   type FormRow,
   type FormValues,
 } from '@/config/academic-forms';
 import { formatDecimal } from '@/lib/utils/decimal';
-import { formatThaiDate, formatThaiDateShort } from '@/lib/utils/thai-date';
-import type { Inline, PdfBuilder, SignatureOptions } from '../builder';
-import { decisionNote, nowrap, type PdfApprovalEntry, type PdfSigner } from '../form-parts';
+import { formatThaiDate, formatThaiDateShort, thaiDateParts } from '@/lib/utils/thai-date';
+import type { PdfApprovalEntry, PdfSigner } from '../form-parts';
+import { t, tc, ts, type FormSheet, type Part } from '../form-sheet';
 
 export interface FormPdfData {
   schoolName: string;
-  /** ที่อยู่ของโรงเรียนสำหรับหัวหนังสือถึงบุคคลภายนอก (null = เว้นให้กรอก — ระบบไม่สมมติที่อยู่) */
+  /** ที่อยู่ของโรงเรียนสำหรับหัวหนังสือถึงบุคคลภายนอก (null = ใช้ที่อยู่ตามแบบของโรงเรียน) */
   schoolAddress: string | null;
   referenceNo: string;
   /** ลำดับการส่งของเอกสาร (1 = ส่งครั้งแรก) */
   contentVersion: number;
   /** ป้ายสถานะภาษาไทย เช่น “ฉบับร่าง” “อนุมัติ” */
   statusLabel: string;
-  /** ลายน้ำ (null = เอกสารที่เสร็จสมบูรณ์แล้ว) */
+  /** ลายน้ำ (null = ไม่มี) */
   watermark: string | null;
   values: FormValues;
   ownerName: string;
@@ -55,10 +58,8 @@ export interface FormContext {
   label(key: string): string;
 }
 
-export interface FormRenderer {
-  landscape?: boolean;
-  render(pdf: PdfBuilder, context: FormContext): void;
-}
+/** ตัวจัดหน้าของแบบ: วาดทุกหน้าของแบบลงบน sheet ตามพิกัดของต้นฉบับ */
+export type FormRenderer = (sheet: FormSheet, context: FormContext) => void;
 
 export function createContext(def: AcademicFormDef, data: FormPdfData): FormContext {
   const fields = new Map(formFields(def).map((field) => [field.key, field]));
@@ -100,75 +101,71 @@ export function createContext(def: AcademicFormDef, data: FormPdfData): FormCont
   };
 }
 
-/** วันที่ในช่องตาราง: 24 พ.ย. 2569 (ไม่ตัดกลางบรรทัด) */
-export const shortDate = (value: string | undefined) => (value ? nowrap(formatThaiDateShort(value)) : '');
+/** วันที่ในช่องตาราง: 24 พ.ย. 2569 */
+export const shortDate = (value: string | undefined) => (value ? formatThaiDateShort(value) : '');
 
-/** วันที่เต็มในประโยค: 24 พฤศจิกายน 2569 */
+/** วันที่เต็มในช่องเดียว: 24 พฤศจิกายน 2569 */
 export const longDate = (value: string) => (value ? formatThaiDate(value) : '');
 
-/** จำนวนแถวว่างของตารางเมื่อยังไม่มีข้อมูล — เอกสารที่มีข้อมูลแล้วไม่เว้นแถวว่างท้ายตาราง (กันการเขียนเพิ่มภายหลัง) */
-export const blankRows = (rows: readonly unknown[], count: number) => (rows.length > 0 ? 0 : count);
+export interface DateParts {
+  weekday: string;
+  day: string;
+  month: string;
+  year: string;
+}
 
-/** รายการช่องทำเครื่องหมายเรียงต่อกันในบรรทัด */
-export function checkList(
-  options: readonly FormOption[],
-  isChecked: (value: string) => boolean,
-  round = false,
-): Inline[] {
-  return options.flatMap((option, index): Inline[] => [
-    { check: isChecked(option.value), round },
-    ` ${option.label}${index < options.length - 1 ? '    ' : ''}`,
-  ]);
+const NO_DATE: DateParts = { weekday: '', day: '', month: '', year: '' };
+
+/** ส่วนของวันที่สำหรับช่อง “วัน…ที่…เดือน…พ.ศ.…” ของแบบ (ยังไม่กรอก = ว่างทุกช่อง) */
+export const dateParts = (value: string | null | undefined): DateParts => thaiDateParts(value) ?? NO_DATE;
+
+/**
+ * ชื่อโรงเรียนที่แบบพิมพ์สองบรรทัดใต้เส้นลงชื่อ: ตัดที่ช่องว่างสุดท้าย
+ * (“ผู้อำนวยการโรงเรียน…” บรรทัดบน และส่วนท้ายของชื่อบรรทัดล่าง ตามแบบต้นฉบับ)
+ */
+export function schoolNameLines(name: string): [string, string] {
+  const index = name.lastIndexOf(' ');
+  return index < 0 ? [name, ''] : [name.slice(0, index), name.slice(index + 1)];
 }
 
 /**
- * หัว “บันทึกข้อความ” ตามแบบหนังสือภายใน
- * พื้นที่ตราครุฑที่มุมซ้ายบนเว้นว่างไว้ — ระบบไม่วาดตราขึ้นเอง (ข้อ 40)
+ * ชื่อในวงเล็บใต้เส้นลงชื่อ ตามตำแหน่งของเส้นประ x0–x1 ในต้นฉบับ
+ * ทราบชื่อ = “(ชื่อ)” จัดกึ่งกลางช่อง, ไม่ทราบ = วงเล็บกับเส้นประตามแบบ
  */
-export function memoHeader(
-  pdf: PdfBuilder,
-  context: FormContext,
-  input: { no: string; date: string; subject: readonly Inline[]; subjectMore?: readonly (readonly Inline[])[] },
+export function named(sheet: FormSheet, b: number, x0: number, x1: number, value: string | null | undefined, size?: number): void {
+  sheet.name(b, (x0 + x1) / 2, value, x1 - x0, size);
+}
+
+/**
+ * ชื่อในวงเล็บใต้เส้นลงชื่อ เมื่อวงเล็บของต้นฉบับไม่ได้อยู่ชิดเส้นประ
+ * ทราบชื่อ = “(ชื่อ)” จัดกึ่งกลางที่ `cx`, ไม่ทราบ = พิมพ์ส่วนของต้นฉบับ (`blank`) ตามเดิม
+ */
+export function nameOr(
+  sheet: FormSheet,
+  b: number,
+  cx: number,
+  width: number,
+  value: string | null | undefined,
+  blank: readonly Part[],
+  size?: number,
 ): void {
-  const { schoolName } = context.data;
-  pdf.tag(context.def.code);
-  pdf.space(2);
-  pdf.text('บันทึกข้อความ', { size: 22, bold: true, align: 'center', after: 8 });
-  pdf.flow([{ bold: 'ส่วนราชการ' }, '  ', { value: schoolName, min: 300, fill: true }]);
-  pdf.flow([
-    { bold: 'ที่' },
-    '  ',
-    { value: input.no, min: 200 },
-    { bold: 'วันที่' },
-    '  ',
-    { value: longDate(input.date), min: 150, fill: true },
-  ]);
-  pdf.flow([{ bold: 'เรื่อง' }, '  ', ...input.subject]);
-  for (const line of input.subjectMore ?? []) pdf.flow(line, { indent: 72 });
-  pdf.space(6);
-  pdf.flow([{ bold: 'เรียน' }, `  ผู้อำนวยการ${schoolName}`], { after: 6 });
+  if (value && value.trim()) sheet.name(b, cx, value, width, size);
+  else sheet.line(b, ...blank);
 }
 
-/** ช่องลงชื่อของผู้พิจารณา (ชื่อจากฐานข้อมูล) พร้อมบันทึกผลการพิจารณาจากระบบ */
-export function signerBlock(pdf: PdfBuilder, signer: PdfSigner, options: SignatureOptions): void {
-  pdf.signature({ ...options, name: signer.name });
-  decisionNote(pdf, signer);
-}
-
-/** ช่องความเห็นของผู้พิจารณา: ความเห็นที่บันทึกในระบบ หรือเส้นประให้เขียนเอง */
-export function opinionBlock(
-  pdf: PdfBuilder,
-  title: string,
-  signer: PdfSigner,
-  options: SignatureOptions,
-  lines = 2,
-): void {
-  pdf.text(title, { size: 11, bold: true, after: 1 });
-  pdf.filled(signer.comment, lines, { size: 11 });
-  signerBlock(pdf, signer, options);
-}
-
-/** ช่องลงชื่อชิดขวา (ครึ่งหน้ากระดาษ) ตามแบบหนังสือราชการ */
-export function rightSignature(pdf: PdfBuilder, options: SignatureOptions, height = 84): void {
-  pdf.columns([() => undefined, (column) => column.signature(options)], { gap: 0, height });
+/**
+ * ข้อความที่ต้นฉบับเกลี่ยช่องไฟให้กว้าง x0–x1 และมีชื่อโรงเรียนจากการตั้งค่าอยู่ในข้อความ
+ * ยาวใกล้เคียงต้นฉบับ (ต่างไม่เกิน 3%) = เกลี่ยให้ตรงช่วงเดิม, ต่างกว่านั้น = ระยะอักษรปกติ
+ * (เริ่มที่ x0 หรือจัดกึ่งกลางช่วงเดิมเมื่อ `centered`)
+ */
+export function spread(
+  sheet: FormSheet,
+  x0: number,
+  x1: number,
+  text: string,
+  options: { size?: number; bold?: boolean; centered?: boolean } = {},
+): Part {
+  const natural = sheet.measure(text, options.size, options.bold === true);
+  if (Math.abs(natural - (x1 - x0)) <= (x1 - x0) * 0.03) return ts(x0, x1, text, options.size, options.bold === true);
+  return options.centered ? tc((x0 + x1) / 2, text, options.size, options.bold === true) : t(x0, text, options.size, options.bold === true);
 }

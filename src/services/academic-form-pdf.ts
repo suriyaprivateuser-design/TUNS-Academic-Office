@@ -2,7 +2,8 @@
  * รวบรวมข้อมูลของเอกสารตามแบบ วก. สำหรับสร้างเอกสาร (PDF)
  *
  * สิทธิ์: ผู้ที่เห็นเอกสารได้ (เจ้าของ ผู้พิจารณา ผู้มีสิทธิ์ตาม Permission Matrix) และมีสิทธิ์ส่งออก
- * เนื้อหา: ค่าปัจจุบันของเอกสาร — ฉบับที่ส่งแล้วตรงกับสำเนาของเวอร์ชันที่ส่ง ฉบับร่างมีลายน้ำกำกับทุกหน้า
+ * เนื้อหา: ค่าปัจจุบันของเอกสาร — ฉบับที่ส่งแล้วตรงกับสำเนาของเวอร์ชันที่ส่ง
+ * ลายน้ำ: เฉพาะฉบับที่ยังใช้เป็นฉบับจริงไม่ได้ (ฉบับร่าง ส่งกลับแก้ไข ไม่อนุมัติ ยกเลิก) — ดู document-print.ts
  */
 import 'server-only';
 import { getAcademicForm, type AcademicFormDef } from '@/config/academic-forms';
@@ -40,9 +41,6 @@ export async function getDocumentPdfData(db: Db, user: CurrentUser, id: string):
       approvalRequestId: editable ? null : detail.item.approvalRequestId,
     }),
   ]);
-  // แบบที่ไม่มีช่องพิจารณา: “ส่งแล้ว” คือเอกสารที่จัดทำเสร็จ จึงไม่มีลายน้ำ
-  const complete = def.approval.length === 0 && status === 'submitted';
-
   return {
     def,
     isDraftPreview: editable,
@@ -52,7 +50,7 @@ export async function getDocumentPdfData(db: Db, user: CurrentUser, id: string):
       referenceNo: detail.item.referenceNo,
       contentVersion: detail.contentVersion,
       statusLabel: DOCUMENT_STATUS_META[status].label,
-      watermark: complete ? null : STATUS_WATERMARK[status],
+      watermark: STATUS_WATERMARK[status],
       values: detail.values,
       ownerName: detail.item.ownerName,
       signers,

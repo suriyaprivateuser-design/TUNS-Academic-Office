@@ -158,6 +158,31 @@ describe('academic form documents as PDF', () => {
     },
   );
 
+  it('prints a document that is waiting for consideration without a watermark, for signing on the form', async () => {
+    const def = GENERIC_FORMS.find((item) => item.id === 'wk02');
+    if (!def) throw new Error('wk02 is not registered');
+    const author = as('teacher-sci');
+    const created = await createDocument(ctx.db, author, def.id, sampleOf(def));
+    const submitted = await submitDocument(ctx.db, author, created.id, 1);
+    const first = await ctx.db.repo(ApprovalRequests).byId(submitted.approvalRequestId);
+    if (!first) throw new Error('no approval request');
+    await decideSubject(ctx.db, as('head-sci'), { requestId: first.id, decision: 'approve', expectedVersion: first.version });
+
+    const { data, isDraftPreview } = await getDocumentPdfData(ctx.db, author, created.id);
+    // ฉบับที่ส่งเสนอแล้ว: หน้าแบบเหมือนแบบของโรงเรียน (ไม่มีลายน้ำ) สถานะอยู่ที่บรรทัดอ้างอิงขอบล่าง
+    expect(isDraftPreview).toBe(false);
+    expect(data.watermark).toBeNull();
+    expect(['รอตรวจสอบ', 'อยู่ระหว่างพิจารณา']).toContain(data.statusLabel);
+    // ผลที่บันทึกแล้วพิมพ์ในช่องของขั้นนั้น ขั้นที่ยังไม่พิจารณาเว้นว่างไว้ให้ลงนาม
+    expect(data.signers.departmentHead).toMatchObject({ name: as('head-sci').displayName, decision: 'approved' });
+    expect(data.signers.deputy).toMatchObject({ name: as('deputy').displayName, decision: null, decidedAt: null });
+    expect(data.signers.director).toMatchObject({ name: as('director').displayName, decision: null, decidedAt: null });
+    expect(data.approvals?.map((entry) => entry.actionLabel)).toEqual(['ส่งเสนอ', 'อนุมัติ/ผ่าน']);
+    const pdf = await renderAcademicForm(def, data, { creationDate: FIXED_DATE });
+    expectValidPdf(pdf);
+    if (process.env.PDF_OUT) writeFileSync(`${process.env.PDF_OUT}-${def.id}-pending.pdf`, pdf);
+  });
+
   it('renders an empty draft as a blank form to fill in by hand', async () => {
     for (const def of GENERIC_FORMS) {
       const author = as(authorOf(def));

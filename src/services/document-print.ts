@@ -6,13 +6,18 @@ import type { DocumentStatus } from '@/config/reference';
 import type { PdfApprovalEntry } from '@/lib/pdf/form-parts';
 import type { TimelineEntry } from './approvals';
 
-/** ลายน้ำบนเอกสารที่ยังไม่เสร็จสมบูรณ์ (null = ไม่มีลายน้ำ) */
+/**
+ * ลายน้ำบนเอกสารที่ยังใช้เป็นฉบับจริงไม่ได้ (null = ไม่มีลายน้ำ)
+ *
+ * เอกสารที่ส่งเสนอแล้วและรอพิจารณา ไม่มีลายน้ำ: เป็นฉบับที่พิมพ์ไปให้ผู้พิจารณาลงนามจริงบนแบบของโรงเรียน
+ * หน้าแบบจึงต้องเหมือนแบบต้นฉบับ — สถานะในระบบอยู่ที่บรรทัดอ้างอิงขอบล่างของหน้า (นอกพื้นที่ของแบบ)
+ */
 export const STATUS_WATERMARK: Record<DocumentStatus, string | null> = {
   draft: 'ฉบับร่าง',
   returned: 'ส่งกลับแก้ไข',
-  submitted: 'รอพิจารณา',
-  pending_review: 'รอพิจารณา',
-  in_consideration: 'รอพิจารณา',
+  submitted: null,
+  pending_review: null,
+  in_consideration: null,
   approved: null,
   rejected: 'ไม่อนุมัติ',
   cancelled: 'ยกเลิก',

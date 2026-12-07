@@ -148,3 +148,10 @@ export function formatThaiDateRange(start: string, end?: string | null): string 
   if (startYear === endYear) return `${formatThaiDayMonth(start)} – ${formatThaiDateShort(end)}`;
   return `${formatThaiDateShort(start)} – ${formatThaiDateShort(end)}`;
 }
+
+const THAI_DIGITS = '๐๑๒๓๔๕๖๗๘๙';
+
+/** แปลงเลขอารบิกเป็นเลขไทย (หนังสือราชการภายนอกของโรงเรียนใช้เลขไทย) */
+export function toThaiDigits(text: string): string {
+  return text.replace(/[0-9]/g, (digit) => THAI_DIGITS[Number(digit)] ?? digit);
+}

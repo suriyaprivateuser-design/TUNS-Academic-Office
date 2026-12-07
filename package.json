@@ -23,6 +23,7 @@
     "docs:check": "tsx scripts/generate-docs.ts --check",
     "apps-script:build": "tsx scripts/build-apps-script.ts",
     "apps-script:check": "tsx scripts/build-apps-script.ts --check",
+    "forms:render": "tsx --conditions=react-server scripts/form-fidelity/render.ts",
     "verify": "npm run lint && npm run typecheck && npm run test && npm run docs:check && npm run apps-script:check && npm run build"
   },
   "dependencies": {

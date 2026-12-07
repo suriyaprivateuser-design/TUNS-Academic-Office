@@ -96,7 +96,7 @@ describe('class leave letter', () => {
     expect(data.days[1]?.periods).not.toBe('–');
     expect(data.impacts.length).toBeGreaterThan(0);
     // ช่องของแบบ วก.3: หน้าที่ของผู้ขอ ช่วงเวลา และช่องพิจารณาที่ยังว่าง
-    expect(data.ownerDuty).toMatch(/^ครูผู้สอนกลุ่มสาระการเรียนรู้/);
+    expect(data.ownerDuty).toMatchObject({ kind: 'teacher', unitName: expect.stringMatching(/วิทยาศาสตร์/) });
     expect(data.timeRange?.start).toMatch(/^\d{2}:\d{2}$/);
     expect((data.timeRange?.start ?? '') < (data.timeRange?.end ?? '')).toBe(true);
     expect(data.signers.deputy).toMatchObject({ decision: null, decidedAt: null });
@@ -135,6 +135,26 @@ describe('class leave letter', () => {
     expect(text).toContain('/FontFile2');
     expect(text).not.toContain('Helvetica');
     if (process.env.PDF_OUT) writeFileSync(`${process.env.PDF_OUT}-draft.pdf`, pdf);
+  });
+
+  it('prints a request that is waiting for consideration without a watermark, for signing on the form', async () => {
+    const submitted = await submitRequest(ctx.db, as('teacher-sci'), requestId, 1);
+    const first = await ctx.db.repo(ApprovalRequests).byId(submitted.approvalRequestId);
+    if (!first) throw new Error('no approval request');
+    await decideClassLeave(ctx.db, as('head-sci'), {
+      requestId: first.id,
+      decision: 'approve',
+      expectedVersion: first.version,
+    });
+    const data = await getLetterData(ctx.db, as('teacher-sci'), requestId, FIXED_DATE);
+    // ฉบับที่ส่งเสนอแล้ว: หน้าแบบเหมือนแบบของโรงเรียน (ไม่มีลายน้ำ) สถานะอยู่ที่บรรทัดอ้างอิงขอบล่าง
+    expect(data.watermark).toBeNull();
+    expect(data.isDraftPreview).toBe(false);
+    expect(['รอตรวจสอบ', 'อยู่ระหว่างพิจารณา']).toContain(data.statusLabel);
+    // ช่องของรองผู้อำนวยการและผู้อำนวยการยังไม่มีผลการพิจารณา — เว้นไว้ให้ลงนามบนแบบ
+    expect(data.signers.deputy).toMatchObject({ name: as('deputy').displayName, decision: null, decidedAt: null });
+    expect(data.signers.director).toMatchObject({ name: as('director').displayName, decision: null, decidedAt: null });
+    expect(data.approvals?.map((entry) => entry.actionLabel)).toEqual(['ส่งเสนอ', 'อนุมัติ/ผ่าน']);
   });
 
   it('uses the submitted snapshot and the approval record once approved, without a watermark', async () => {

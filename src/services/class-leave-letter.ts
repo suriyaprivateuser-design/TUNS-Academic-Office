@@ -7,7 +7,7 @@
 import 'server-only';
 import { DOCUMENT_STATUS_META, LEAVE_DAY_MODES } from '@/config/reference';
 import { forbidden } from '@/lib/errors';
-import type { ClassLeaveLetterData } from '@/lib/pdf/class-leave-letter';
+import type { ClassLeaveLetterData, LetterDuty } from '@/lib/pdf/class-leave-letter';
 import { toSchoolDate } from '@/lib/utils/thai-date';
 import type { Db } from '@/repositories/db';
 import { ClassLeaveRequests } from '@/schemas/database/class-leave';
@@ -61,12 +61,12 @@ export async function getLetterData(
   const nameOfDepartment = (id: string | null) => departments.find((item) => item.id === id)?.name_th ?? null;
   const headDepartmentName = nameOfDepartment(headOfDepartment?.department_id ?? null);
   const headUnitName = units.find((item) => item.id === headOfUnit?.unit_id)?.name_th ?? null;
-  const ownerDuty = headDepartmentName
-    ? `หัวหน้ากลุ่มสาระการเรียนรู้${headDepartmentName}`
+  const ownerDuty: LetterDuty | null = headDepartmentName
+    ? { kind: 'departmentHead', unitName: headDepartmentName }
     : headUnitName
-      ? `หัวหน้างาน${headUnitName}`
+      ? { kind: 'unitHead', unitName: headUnitName }
       : departmentName
-        ? `ครูผู้สอนกลุ่มสาระการเรียนรู้${departmentName}`
+        ? { kind: 'teacher', unitName: departmentName }
         : null;
 
   let students: ClassLeaveLetterData['students'];

@@ -17,15 +17,19 @@ const securityHeaders = [
   { key: 'Strict-Transport-Security', value: 'max-age=63072000; includeSubDomains' },
 ];
 
+/** ไฟล์ที่ตัวสร้าง PDF (src/lib/pdf/builder.ts) อ่านจากดิสก์ */
+const PDF_ASSETS = ['./assets/fonts/*.ttf', './assets/emblems/*.png'];
+
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
   // pdfkit อ่านไฟล์ข้อมูลฟอนต์จาก node_modules ด้วย fs จึงต้องไม่ถูก bundle
   serverExternalPackages: ['pdfkit'],
-  // ฟอนต์ของตัวสร้าง PDF อ่านด้วย fs ตอนทำงาน จึงต้องระบุให้รวมไปกับฟังก์ชันของ route ที่สร้าง PDF
+  // ฟอนต์และตรา (ตราครุฑ ตราโรงเรียน) ของตัวสร้าง PDF อ่านด้วย fs ตอนทำงาน
+  // จึงต้องระบุให้รวมไปกับฟังก์ชันของ route ที่สร้าง PDF — ถ้าขาด เอกสารบนเซิร์ฟเวอร์จะไม่มีตรา
   outputFileTracingIncludes: {
-    '/api/class-leave/[id]/pdf': ['./assets/fonts/*'],
-    '/api/documents/[id]/pdf': ['./assets/fonts/*'],
+    '/api/class-leave/[id]/pdf': PDF_ASSETS,
+    '/api/documents/[id]/pdf': PDF_ASSETS,
   },
   images: {
     remotePatterns: [

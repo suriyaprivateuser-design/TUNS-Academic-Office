@@ -26,6 +26,10 @@ tests/e2e/.auth/
 dist/
 !apps-script/dist/
 
+# python (เครื่องมือตรวจแบบฟอร์มใน scripts/form-fidelity)
+__pycache__/
+*.pyc
+
 # OS / editor
 .DS_Store
 Thumbs.db

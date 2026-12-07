@@ -50,6 +50,14 @@
 | แม่แบบเอกสารจริง | ไม่มี | ใช้ตัวสร้าง PDF ในตัวระบบเป็น “ฉบับตัวอย่าง” พร้อมลายน้ำ จนกว่าจะได้ Google Docs Template จริง |
 | เครือข่ายของเครื่องพัฒนา | เข้า `undraw.co`, `ui.shadcn.com`, เว็บเอกสารทางการไม่ได้ | เขียนภาพประกอบ SVG เอง อ้างอิงซอร์ส shadcn/ui และเอกสารจาก GitHub กับแพ็กเกจที่ติดตั้งจริง |
 
+### 3.1 สิ่งที่ได้รับเพิ่มหลังเริ่มงาน
+
+| รายการ | สิ่งที่ได้รับ | ผลต่อระบบ |
+|---|---|---|
+| แบบฟอร์มจริงของโรงเรียน | โฟลเดอร์ “เอกสารดาวน์โหลดวิชาการ” (วก.1–วก.13 เป็นไฟล์ PDF) | ระบบรองรับทั้ง 13 แบบ และสร้าง PDF ตรงกับไฟล์ต้นฉบับทุกตำแหน่ง — รายละเอียดและวิธีตรวจใน `docs/ACADEMIC_FORMS.md` |
+| ตราโรงเรียน | ไฟล์ตรา PNG 400 × 400 พิกเซล | ใช้บนเอกสารตามแบบ และบนหน้าเข้าสู่ระบบ/แถบเมนู แทนเครื่องหมายชั่วคราว (`assets/emblems/README.md`) |
+| ตราครุฑ | ภาพที่ฝังอยู่ในไฟล์แบบ “บันทึกข้อความ” ของโรงเรียน | ใช้ที่หัวบันทึกข้อความ/หนังสือ ตามตำแหน่งของแบบ |
+
 ## 4. การตัดสินใจหลัก
 
 เวอร์ชันทั้งหมดตรวจจาก npm registry และ `peerDependencies` จริงก่อนติดตั้ง และ pin แบบ exact พร้อม lockfile
@@ -63,7 +71,7 @@
 | UI Primitives | shadcn/ui (คัดลอกซอร์สเข้า repo) บน `radix-ui` 1.8.1 | CLI ของ shadcn เข้า registry ไม่ได้จากเครื่องพัฒนา จึงนำซอร์สทางการจาก GitHub มาปรับ มี `components.json` ให้ใช้ CLI ต่อได้ |
 | Icons | `lucide-react` 1.79.0 ชุดเดียว | ตรวจชื่อ export ทุกตัวกับเวอร์ชันที่ติดตั้งแล้ว รวม mapping ไว้ที่ `src/config/icons.ts` |
 | ฟอนต์ UI | Noto Sans Thai (Variable) แบบ self-host ผ่าน `@fontsource-variable` | มีหัว อ่านง่ายสำหรับงานเอกสาร ไม่พึ่งเครือข่ายตอน build · LINE Seed Sans TH ไม่มีแพ็กเกจทางการบน npm |
-| ฟอนต์เอกสาร | Sarabun (OFL) ฝังใน PDF | ตระกูลเดียวกับ TH Sarabun ที่หนังสือราชการใช้ เมื่อได้แม่แบบจริงจะยึดตามแม่แบบ |
+| ฟอนต์เอกสาร | TH SarabunPSK (SIL OFL 1.1) ฝังใน PDF | ฟอนต์เดียวกับแบบฟอร์มต้นฉบับของโรงเรียน ความกว้างตัวอักษรจึงตรงกับแบบทุกตำแหน่ง (เดิมใช้ Sarabun ก่อนได้รับแบบจริง) |
 | Authentication | Auth.js (`next-auth` 5.0.0-beta.32) + Google OIDC | รุ่นเดียวที่ออกแบบสำหรับ App Router และประกาศรองรับ Next 16 · **ความเสี่ยง:** ยังเป็น beta จึงห่อไว้หลัง `src/lib/auth` เพื่อเปลี่ยนได้ในจุดเดียว |
 | ฐานข้อมูล | Google Sheets 9 ไฟล์ ผ่าน `StorageAdapter` | ตามข้อกำหนด · ไม่ใช้ Supabase/Firebase/MongoDB/PostgreSQL |
 | การเขียนข้อมูล | **Write Gateway** บน Google Apps Script + `LockService` ทุกการเขียนผ่านจุดเดียว | Sheets ไม่มี transaction · lock ในหน่วยความจำของ Next.js ใช้ข้าม serverless instance ไม่ได้ |
@@ -71,7 +79,7 @@
 | Google API Client | เรียก REST ตรงด้วย `fetch` + `google-auth-library` 11.3.4 | แพ็กเกจ `googleapis` ใหญ่เกินจำเป็นสำหรับ serverless และควบคุม retry/backoff เองได้ชัดเจนกว่า |
 | ที่เก็บไฟล์ | Google Drive (แนะนำ Shared Drive) ผ่าน `DriveAdapter` | Service Account ไม่มีโควตาพื้นที่ของตนเองใน My Drive จึงต้องให้ Shared Drive เป็นเจ้าของไฟล์ |
 | อัปโหลดไฟล์ใหญ่ | Upload Session: backend ขอ resumable session แล้ว browser ส่งไฟล์ตรงไป Google | Vercel จำกัด request body ราว 4.5 MB · ไม่ส่ง credentials ไป browser |
-| สร้าง PDF | `google-docs` driver (แม่แบบจริง) และ `builtin-pdf` driver (`pdfkit` 0.21.0) | builtin ใช้เป็นฉบับตัวอย่างใน Development และทดสอบการแสดงผลภาษาไทยได้จริงโดยไม่ต้องมี credentials |
+| สร้าง PDF | ตัวจัดหน้าในระบบ (`pdfkit` 0.21.0) วางแบบ วก.1–วก.13 ตามพิกัดของไฟล์ต้นฉบับ | ได้เอกสารตรงแบบของโรงเรียนโดยไม่ต้องมี credentials และตรวจเทียบกับต้นฉบับได้ด้วยเครื่องมือใน `scripts/form-fidelity/` · การสร้างจาก Google Docs Template ยังไม่ได้ทำ (ต้องมี Google Workspace ของโรงเรียน) |
 | การทดสอบ | Vitest 5.1.1 (unit/integration), Playwright 1.63.0 (E2E) | Playwright ตรงกับเบราว์เซอร์ที่ติดตั้งในเครื่องพัฒนา |
 
 ## 5. สถาปัตยกรรมโดยย่อ
