@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { expectNoHorizontalOverflow, loginAs, uniqueName, type Persona } from './helpers';
+import { decide, expectNoHorizontalOverflow, loginAs, uniqueName, type Persona } from './helpers';
 
 // วันจันทร์และวันอังคารในอนาคต (ตารางเรียนสาธิตเป็นรายสัปดาห์ จึงไม่ขึ้นกับวันที่รันการทดสอบ)
 const MONDAY = '2027-01-11';
@@ -53,20 +53,6 @@ async function submit(page: Page) {
   await page.getByRole('button', { name: 'ส่งเสนออนุมัติ' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'ส่งเสนออนุมัติ' }).click();
   await page.waitForURL(/\/class-leave\/[0-9a-f-]{36}$/);
-}
-
-/** ผู้พิจารณาเปิดจากกล่องงาน แล้วดำเนินการ */
-async function decide(page: Page, persona: Persona, title: string, action: 'approve' | 'return', comment?: string) {
-  await loginAs(page, persona);
-  await page.goto('/documents/approvals');
-  await page.getByRole('link', { name: title }).click();
-  await expect(page.getByText('รอคุณพิจารณา', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: action === 'approve' ? /^(ผ่านการตรวจสอบ|อนุมัติ)$/ : 'ส่งกลับแก้ไข' }).click();
-  const dialog = page.getByRole('dialog');
-  if (comment) await dialog.getByRole('textbox').fill(comment);
-  await dialog.getByRole('button', { name: action === 'approve' ? /^(ผ่านการตรวจสอบ|อนุมัติ)$/ : 'ส่งกลับแก้ไข' }).click();
-  await expect(dialog).toBeHidden();
-  await expect(page.getByText('รอคุณพิจารณา', { exact: true })).toHaveCount(0);
 }
 
 test.describe('หนังสือขอเวลาเรียน', () => {

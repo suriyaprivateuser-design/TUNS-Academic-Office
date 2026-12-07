@@ -39,6 +39,32 @@ export async function expectNoHorizontalOverflow(page: Page): Promise<void> {
   expect(overflow, 'horizontal overflow in px').toBeLessThanOrEqual(0);
 }
 
+const APPROVE = /^(ผ่านการตรวจสอบ|อนุมัติ)$/;
+
+/**
+ * ผู้พิจารณาเปิดเอกสารจากกล่องงานอนุมัติ แล้วดำเนินการในขั้นของตน
+ * ใช้ได้กับเอกสารทุกประเภทที่เข้ากระบวนการอนุมัติ (หนังสือขอเวลาเรียน และเอกสารตามแบบ วก.)
+ */
+export async function decide(
+  page: Page,
+  persona: Persona,
+  title: string,
+  action: 'approve' | 'return',
+  comment?: string,
+): Promise<void> {
+  const button = action === 'approve' ? APPROVE : 'ส่งกลับแก้ไข';
+  await loginAs(page, persona);
+  await page.goto('/documents/approvals');
+  await page.getByRole('link', { name: title }).click();
+  await expect(page.getByText('รอคุณพิจารณา', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: button }).click();
+  const dialog = page.getByRole('dialog');
+  if (comment) await dialog.getByRole('textbox').fill(comment);
+  await dialog.getByRole('button', { name: button }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText('รอคุณพิจารณา', { exact: true })).toHaveCount(0);
+}
+
 /**
  * ทำ `trigger` ที่เรียก Server Action แล้วรอจนคำขอนั้นตอบกลับครบ
  *
