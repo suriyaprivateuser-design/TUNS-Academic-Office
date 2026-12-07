@@ -2,12 +2,13 @@
  * วก.10 แบบรายงานผลการสอนซ่อมเสริม/ชดเชย (2 หน้า)
  * พิกัดถอดจากแบบต้นฉบับของโรงเรียน (A4 แนวตั้ง, TH SarabunPSK 16 pt)
  *
- *   - “ซ่อมเสริม/ชดเชย” ในแบบให้เลือกอย่างใดอย่างหนึ่ง: ระบบขีดฆ่าคำที่ไม่ได้เลือก
+ *   - “ซ่อมเสริม/ชดเชย” ในแบบให้เลือกอย่างใดอย่างหนึ่ง: เมื่อเลือกแล้วพิมพ์เฉพาะคำที่เลือก (ตัดอีกคำออก)
+ *     ยังไม่เลือก (แบบเปล่า) พิมพ์ทั้งสองคำตามต้นฉบับ
  *   - แบบพิมพ์ช่องรายการสอนไว้ 3 รายการ รายการที่ 4 เป็นต้นไปพิมพ์ต่อด้วยรูปแบบและระยะเดียวกัน
  */
 import 'server-only';
 import type { FormRow } from '@/config/academic-forms';
-import { c, f, struck, t, tc, tr, ts, type FormSheet, type Leader } from '../form-sheet';
+import { c, f, t, tc, tr, ts, type FormSheet, type Leader } from '../form-sheet';
 import { longDate, named, type FormRenderer } from './shared';
 
 const LEFT = 72.03;
@@ -17,7 +18,11 @@ const SESSION_PITCH = 126.63;
 const FLOW = { right: RIGHT, indent: LEFT, pitch: 18.1 } as const;
 
 /** รายการสอนหนึ่งรายการ — `index` 0 ใช้พิกัดของรายการที่ 1 ในแบบ, 1 ขึ้นไปใช้พิกัดของรายการที่ 2–3 */
-function session(s: FormSheet, index: number, row: FormRow, crossed: string | null): void {
+/** ระยะเว้นระหว่างข้อความกับช่องเส้นประที่ตามมา เมื่อข้อความสั้นลงเพราะตัดคำที่ไม่ได้เลือกออก */
+const GAP = 4;
+
+/** `chosen` = คำที่เลือก ('ซ่อมเสริม' | 'ชดเชย') หรือ null เมื่อยังไม่เลือก */
+function session(s: FormSheet, index: number, row: FormRow, chosen: string | null): void {
   // รายการที่ 3 เป็นต้นไปอยู่ห่างจากรายการที่ 2 ครั้งละหนึ่งระยะ (รายการที่เกิน 3 เลื่อนเนื้อหาถัดไปลงตาม)
   const slot = Math.min(index, 2);
   const dy = slot === 0 ? 0 : (slot - 1) * (469.5 - 342.88);
@@ -26,12 +31,13 @@ function session(s: FormSheet, index: number, row: FormRow, crossed: string | nu
   s.keep(y(slot === 0 ? 202 : 328.5), y(slot === 0 ? 257 : 384));
 
   if (slot === 0) {
+    const opening = `1. จัดการสอน ${chosen ?? 'ซ่อมเสริม/ชดเชย'} รหัสวิชา`;
     s.flowLines(
       [
         [
           216.25,
-          struck(ts(108.02, 279.95, '1. จัดการสอน ซ่อมเสริม/ชดเชย รหัสวิชา'), crossed),
-          f(279.85, 323.98, row.courseCode),
+          chosen ? t(108.02, opening) : ts(108.02, 279.95, opening),
+          f(chosen ? Math.min(279.85, 108.02 + s.measure(opening) + GAP) : 279.85, 323.98, row.courseCode),
           t(330.7, 'ชื่อวิชา'),
           f(362.72, 523.73, row.courseName),
         ],
@@ -67,6 +73,9 @@ function session(s: FormSheet, index: number, row: FormRow, crossed: string | nu
     return;
   }
 
+  // เลือกแล้ว: “รหัสวิชา” และช่องรหัสวิชาเลื่อนมาต่อท้ายคำที่เลือก
+  const codeLabelX = chosen ? 169.63 + s.measure(`${chosen} `) : 243.99;
+  const codeFieldX = chosen ? Math.min(281.5, codeLabelX + s.measure('รหัสวิชา') + GAP) : 281.5;
   s.flowLines(
     [
       [
@@ -74,9 +83,9 @@ function session(s: FormSheet, index: number, row: FormRow, crossed: string | nu
         // เลขสองหลักชิดขวาที่ตำแหน่งเดียวกับเลขหลักเดียวของแบบ
         index < 9 ? t(108.02, `${index + 1}.`) : tr(108.02 + s.measure('2.'), `${index + 1}.`),
         t(119.25, 'จัดการสอน'),
-        struck(t(169.63, 'ซ่อมเสริม/ชดเชย'), crossed),
-        t(243.99, 'รหัสวิชา'),
-        f(281.5, 325.69, row.courseCode),
+        t(169.63, chosen ?? 'ซ่อมเสริม/ชดเชย'),
+        t(codeLabelX, 'รหัสวิชา'),
+        f(codeFieldX, 325.69, row.courseCode),
         t(331.1, 'ชื่อวิชา'),
         f(362.72, 523.73, row.courseName),
       ],
@@ -122,8 +131,11 @@ function session(s: FormSheet, index: number, row: FormRow, crossed: string | nu
 export const wk10: FormRenderer = (s, { data, v, has, rows }) => {
   const { departmentHead, deputy, director } = data.signers;
   const kind = v('kind');
-  // คำที่ไม่ได้เลือก ถูกขีดฆ่าในข้อความของแบบ
-  const crossed = kind === 'remedial' ? 'ชดเชย' : kind === 'makeup' ? 'ซ่อมเสริม' : null;
+  // คำที่เลือก — พิมพ์เฉพาะคำนี้ อีกคำตัดออก (ไม่ขีดฆ่า)
+  const chosen = kind === 'remedial' ? 'ซ่อมเสริม' : kind === 'makeup' ? 'ชดเชย' : null;
+  // ข้อความต่อจาก “ได้ขออนุญาตจัดการสอน” ขึ้นบรรทัดใหม่ที่ “ชดเชย” ตามต้นฉบับ
+  const memoLead = chosen === 'ซ่อมเสริม' ? 'ตามเอกสารบันทึกข้อความ เลขที่' : 'ชดเชย ตามเอกสารบันทึกข้อความ เลขที่';
+  const memoFieldX = chosen === 'ซ่อมเสริม' ? Math.min(243.48, LEFT + s.measure(memoLead) + GAP) : 243.48;
   const sessions = rows('sessions');
 
   /* ---------- หน้า 1 ---------- */
@@ -144,12 +156,12 @@ export const wk10: FormRenderer = (s, { data, v, has, rows }) => {
         t(LEFT, 'กลุ่มสาระการเรียนรู้/งาน'),
         f(180.05, 365.32, v('unitName'), { pattern: '.65 +0.62 .2' }),
         ts(368.53, 474.4, 'ได้ขออนุญาตจัดการสอน'),
-        struck(ts(477.67, 523.3, 'ซ่อมเสริม/'), crossed === 'ซ่อมเสริม' && crossed),
+        ...(chosen === 'ชดเชย' ? [] : [chosen ? t(477.67, 'ซ่อมเสริม') : ts(477.67, 523.3, 'ซ่อมเสริม/')]),
       ],
       [
         180.05,
-        struck(ts(LEFT, 239.79, 'ชดเชย ตามเอกสารบันทึกข้อความ เลขที่'), crossed === 'ชดเชย' && crossed),
-        f(243.48, 290.27, v('memoNo')),
+        chosen === 'ซ่อมเสริม' ? t(LEFT, memoLead) : ts(LEFT, 239.79, memoLead),
+        f(memoFieldX, 290.27, v('memoNo')),
         t(293.3, 'ลงวันที่'),
         f(323.1, 453.09, longDate(v('memoDate'))),
         // ช่องว่างท้ายข้อความ = เว้นวรรคเมื่อบรรทัดนี้ถูกพิมพ์ต่อกับบรรทัดถัดไป (ต้นฉบับเว้นวรรคตรงนี้)
@@ -161,10 +173,10 @@ export const wk10: FormRenderer = (s, { data, v, has, rows }) => {
   );
 
   const count = Math.max(3, sessions.length);
-  // รายการที่ไม่ได้ใช้ของแบบ (ไม่มีข้อมูล) คงไว้ตามต้นฉบับ ไม่ขีดฆ่า
+  // รายการที่ไม่ได้ใช้ของแบบ (ไม่มีข้อมูล) คงไว้ตามต้นฉบับ พิมพ์ทั้งสองคำ
   for (let index = 0; index < count; index += 1) {
     const row = sessions[index];
-    session(s, index, row ?? {}, row ? crossed : null);
+    session(s, index, row ?? {}, row ? chosen : null);
   }
 
   s.keep(582, 620);

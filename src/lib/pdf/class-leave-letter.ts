@@ -16,7 +16,7 @@ import { formatThaiDate, formatThaiDateFull } from '@/lib/utils/thai-date';
 import { dateParts, nameOr, schoolNameLines, spread } from './academic-forms/shared';
 import { MUTED, PdfBuilder } from './builder';
 import { approvalRecord, continuationSheet, nowrap, thaiClock, type PdfApprovalEntry, type PdfSigner } from './form-parts';
-import { FormSheet, f, struck, t, tc, ts, type Part } from './form-sheet';
+import { FormSheet, f, t, tc, ts, type Part } from './form-sheet';
 
 /** ผลการพิจารณาของผู้ลงนามหนึ่งช่องในแบบฟอร์ม (ที่มา: services/form-signers) */
 export type LetterSigner = PdfSigner;
@@ -75,7 +75,7 @@ const LEFT = 82.83;
 const RIGHT = 538.56;
 const FLOW = { right: RIGHT, indent: LEFT, pitch: 18.1 } as const;
 
-/** ตัวเลือกหน้าที่ของผู้ขอในแบบ (พิมพ์ติดกันคั่นด้วย “/” ให้ขีดฆ่าข้อที่ไม่ใช้) */
+/** ตัวเลือกหน้าที่ของผู้ขอในแบบ (พิมพ์ติดกันคั่นด้วย “/” — เมื่อรู้หน้าที่แล้วพิมพ์เฉพาะข้อที่เลือก) */
 const DUTIES = [
   ['unitHead', 'หัวหน้างาน'],
   ['departmentHead', 'หัวหน้ากลุ่มสาระการเรียนรู้'],
@@ -144,18 +144,19 @@ export function drawClassLeaveForm(s: FormSheet, data: ClassLeaveLetterData): vo
   );
   s.line(231.45, t(LEFT, 'เรียน'), t(118.85, `ผู้อำนวยการ${data.schoolName}`));
 
-  // “ปฏิบัติหน้าที่ หัวหน้างาน/หัวหน้ากลุ่มสาระการเรียนรู้/ครูผู้สอนกลุ่มสาระการเรียนรู้”: ขีดฆ่าข้อที่ไม่ใช่หน้าที่ของผู้ขอ
+  // “ปฏิบัติหน้าที่ หัวหน้างาน/หัวหน้ากลุ่มสาระการเรียนรู้/ครูผู้สอนกลุ่มสาระการเรียนรู้”
+  // รู้หน้าที่ของผู้ขอแล้ว: พิมพ์เฉพาะข้อที่เลือก ตัดข้ออื่นออก และช่องชื่อกลุ่มสาระ/งานต่อท้ายทันที
+  // ยังไม่รู้ (แบบเปล่า): พิมพ์ทุกข้อตามต้นฉบับ
+  const chosenDuty = DUTIES.find(([kind]) => kind === data.ownerDuty?.kind)?.[1] ?? null;
   const duty: Part[] = [];
   let dutyX = LEFT;
-  const dutyText = (text: string, crossed: boolean) => {
-    duty.push(struck(t(dutyX, text), crossed && text));
+  for (const text of chosenDuty
+    ? [`ปฏิบัติหน้าที่ ${chosenDuty}`]
+    : ['ปฏิบัติหน้าที่ ', ...DUTIES.flatMap(([, label], index) => (index > 0 ? ['/', label] : [label]))]) {
+    duty.push(t(dutyX, text));
     dutyX += s.measure(text);
-  };
-  dutyText('ปฏิบัติหน้าที่ ', false);
-  DUTIES.forEach(([kind, label], index) => {
-    if (index > 0) dutyText('/', false);
-    dutyText(label, data.ownerDuty !== null && data.ownerDuty.kind !== kind);
-  });
+  }
+  const dutyFieldX = chosenDuty ? Math.min(428.34, dutyX + 4) : 428.34;
 
   // เนื้อความ: ค่าพิมพ์บนเส้นประของช่อง ช่องที่ค่ายาวกว่าช่องได้พื้นที่จากช่องอื่นในบรรทัดเดียวกัน
   s.flowLines(
@@ -167,7 +168,7 @@ export function drawClassLeaveForm(s: FormSheet, data: ClassLeaveLetterData): vo
         t(393.06, 'ตำแหน่ง'),
         f(428.63, 537.97, data.ownerPosition, { pattern: '.38 +0.46 .4' }),
       ],
-      [276.65, duty, f(428.34, 537.02, data.ownerDuty?.unitName, { label: 'ปฏิบัติหน้าที่' })],
+      [276.65, duty, f(dutyFieldX, 537.02, data.ownerDuty?.unitName, { label: 'ปฏิบัติหน้าที่' })],
       [
         294.67,
         t(LEFT, 'มีความประสงค์ขออนุญาตนำนักเรียน จำนวน'),
