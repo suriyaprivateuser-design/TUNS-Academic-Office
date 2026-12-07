@@ -10,6 +10,7 @@ import {
   getGoogleWorkspaceStatus,
   getLocalDataDir,
   getSheetsCacheTtlMs,
+  isDemoSharedStateVerbose,
 } from '@/lib/env';
 import { AppError } from '@/lib/errors';
 import { GoogleApiClient, createServiceAccountTokenProvider } from '@/lib/google/client';
@@ -17,13 +18,14 @@ import { GoogleSheetsService } from '@/lib/google/sheets';
 import { AppsScriptGatewayClient } from './apps-script-client';
 import { GoogleSheetsAdapter } from './google-sheets-adapter';
 import { LocalStorageAdapter } from './local-adapter';
-import { SharedBlobStore, createVercelRuntimeCacheChannel } from './shared-state';
+import { SharedSnapshot } from './shared-snapshot';
+import { SharedBlobStore, createVercelRuntimeCacheChannel, type SharedStateEventSink } from './shared-state';
 import type { StorageAdapter } from './types';
 
 interface StorageGlobals {
   __tunsStorage?: { key: string; adapter: StorageAdapter };
   __tunsGoogleClient?: { key: string; client: GoogleApiClient };
-  __tunsSharedState?: { key: string; blobs: SharedBlobStore };
+  __tunsSharedState?: { key: string; snapshot: SharedSnapshot };
 }
 
 const globals = globalThis as typeof globalThis & StorageGlobals;
@@ -53,27 +55,56 @@ export function getGoogleApiClient(): GoogleApiClient {
   return globals.__tunsGoogleClient.client;
 }
 
+/** เหตุการณ์ที่บอกว่าที่เก็บร่วมทำงานผิดจากปกติ — ที่เหลือเป็นตัวเลขประกอบการวินิจฉัย */
+const SHARED_STATE_WARNINGS = new Set([
+  'channel-error',
+  'confirm-failed',
+  'gave-up',
+  'diverged',
+  'repaired',
+  'dead-pointer',
+  'unreadable',
+  'write-on-stale-base',
+]);
+
 /**
- * ที่เก็บสถานะร่วมของโหมดสาธิต (ฐานข้อมูลและไฟล์ใช้ชุดเดียวกัน) — null เมื่อไม่ได้ใช้
+ * บันทึกพฤติกรรมของที่เก็บร่วมลง log ของโฮสต์ (ไม่มีข้อมูลของผู้ใช้ — มีเพียงเลขลำดับรุ่น ขนาด และเวลา)
+ * ใช้ตรวจว่าเว็บสาธิตเห็นข้อมูลตรงกันทุก instance จริงหรือไม่
+ */
+const logSharedState: SharedStateEventSink = (event, data) => {
+  if (!SHARED_STATE_WARNINGS.has(event) && !isDemoSharedStateVerbose()) return;
+  console.warn(`[demo-shared-state] ${event} ${JSON.stringify(data)}`);
+};
+
+/**
+ * snapshot ร่วมของโหมดสาธิต (ฐานข้อมูลและไฟล์ใช้ชุดเดียวกัน) — null เมื่อไม่ได้ใช้
  * มีได้เฉพาะกับที่เก็บข้อมูล local ซึ่งเก็บ Demo Data เท่านั้น
  */
-export function getDemoSharedBlobs(): SharedBlobStore | null {
+export function getDemoSharedSnapshot(): SharedSnapshot | null {
   if (getDataDriver() !== 'local' || getDemoSharedState() !== 'vercel-runtime-cache') return null;
   const key = `vercel-runtime-cache:${getDemoSharedScope()}`;
   if (globals.__tunsSharedState?.key !== key) {
-    globals.__tunsSharedState = {
-      key,
-      blobs: new SharedBlobStore(createVercelRuntimeCacheChannel(getDemoSharedScope())),
-    };
+    const blobs = new SharedBlobStore(createVercelRuntimeCacheChannel(getDemoSharedScope(), logSharedState), {
+      onEvent: logSharedState,
+    });
+    globals.__tunsSharedState = { key, snapshot: new SharedSnapshot(blobs, { onEvent: logSharedState }) };
   }
-  return globals.__tunsSharedState.blobs;
+  return globals.__tunsSharedState.snapshot;
+}
+
+/**
+ * true เมื่อที่เก็บข้อมูลไม่มีตัวล็อกกลางสำหรับผู้เขียนหลายราย (เว็บสาธิตบน serverless)
+ * งานเขียนเบื้องหลังที่ทำพร้อมกับคำขอถัดไปของผู้ใช้จึงควรทำให้เสร็จก่อนตอบ (ดู after-response.ts)
+ */
+export function hasUnlockedSharedStore(): boolean {
+  return getDemoSharedSnapshot() !== null;
 }
 
 export function getStorage(): StorageAdapter {
   const driver = getDataDriver();
 
   if (driver === 'local') {
-    const shared = getDemoSharedBlobs();
+    const shared = getDemoSharedSnapshot();
     const dataDir = getLocalDataDir();
     const key = shared ? `local:shared:${getDemoSharedScope()}` : `local:${dataDir ?? ':memory:'}`;
     if (globals.__tunsStorage?.key !== key) {

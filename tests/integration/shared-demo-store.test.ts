@@ -7,7 +7,8 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { LocalDriveAdapter, SHARED_DEMO_MAX_FILE_BYTES } from '@/lib/drive/local-drive';
 import { APP_PROPERTY } from '@/lib/drive/types';
 import { LocalStorageAdapter } from '@/lib/storage/local-adapter';
-import { SharedBlobStore } from '@/lib/storage/shared-state';
+import { SharedSnapshot } from '@/lib/storage/shared-snapshot';
+import { SharedBlobStore, type BlobPointer } from '@/lib/storage/shared-state';
 import { Db } from '@/repositories/db';
 import { Users } from '@/schemas/database/master';
 import { ServiceCategories } from '@/schemas/database/service-hub';
@@ -15,7 +16,12 @@ import { getDocumentPdfData } from '@/services/academic-form-pdf';
 import { createDocument } from '@/services/academic-forms';
 import { demoUserId, seedDemoData } from '@/services/demo-seed';
 import { loadCurrentUser } from '@/services/identity';
-import { MemoryChannel } from '../fakes/shared-channel';
+import {
+  FAST_BLOB_OPTIONS,
+  FAST_SNAPSHOT_TIMINGS,
+  MemoryChannel,
+  SNAPSHOT_POINTER_KEY,
+} from '../fakes/shared-channel';
 import { PDF_BYTES } from '../helpers/context';
 import { FORM_SAMPLES } from '../helpers/form-samples';
 
@@ -23,21 +29,43 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('demo data shared between serverless instances', () => {
   let channel: MemoryChannel;
-  /** เวลาที่ผู้ใช้เขียนล่าสุด — ในระบบจริงมาจาก cookie `tuns_fresh` */
-  let wroteAt: number | undefined;
+  /** เครื่องหมายการเขียนล่าสุดของผู้ใช้ — ในระบบจริงเก็บใน cookie `tuns_fresh` */
+  let mark: number | undefined;
 
   /** หนึ่ง instance: หน่วยความจำของตัวเอง แต่ใช้ที่เก็บร่วมเดียวกับ instance อื่น */
+  const newSnapshot = () =>
+    new SharedSnapshot(new SharedBlobStore(channel, FAST_BLOB_OPTIONS), { timings: FAST_SNAPSHOT_TIMINGS });
+
+  /** instance ที่ใช้เฉพาะฐานข้อมูล (process ที่ยังไม่เคยเรียกใช้ที่เก็บไฟล์) */
+  function databaseOnly() {
+    const snapshot = newSnapshot();
+    const storage = new LocalStorageAdapter(null, snapshot);
+    /** Db ของหนึ่งคำขอ (อ่านเครื่องหมายครั้งเดียวต่อคำขอ เหมือนของจริง) */
+    const request = () => new Db(storage, async () => mark);
+    return { storage, snapshot, request };
+  }
+
   function instance() {
-    const blobs = new SharedBlobStore(channel);
-    const storage = new LocalStorageAdapter(null, blobs);
-    const drive = new LocalDriveAdapter(null, blobs);
-    /** Db ของหนึ่งคำขอ (อ่านเวลาที่เขียนล่าสุดครั้งเดียวต่อคำขอ เหมือนของจริง) */
-    const request = () => new Db(storage, async () => wroteAt);
-    return { storage, drive, request };
+    const base = databaseOnly();
+    const drive = new LocalDriveAdapter(null, base.snapshot, {
+      minFreshAt: async () => mark,
+      markWrite: async (written) => {
+        mark = Math.max(mark ?? 0, written);
+      },
+    });
+    return { ...base, drive };
   }
   type Instance = ReturnType<typeof instance>;
+  type DatabaseInstance = ReturnType<typeof databaseOnly>;
 
-  async function addCategory(target: Instance, code: string, options: { pause?: boolean } = {}): Promise<void> {
+  /** หลังเขียนสำเร็จ ระบบจริงเก็บเครื่องหมายของการเขียนไว้กับผู้ใช้ (UnitOfWork.commit → markWrite) */
+  const remember = (target: DatabaseInstance) => {
+    mark = Math.max(mark ?? 0, target.storage.writeMark() ?? 0);
+  };
+
+  const pointer = () => channel.pointer('snapshot') as BlobPointer;
+
+  async function addCategory(target: DatabaseInstance, code: string): Promise<void> {
     const db = target.request();
     const uow = db.unitOfWork({ action: 'test.addCategory', actorId: null });
     uow.add(
@@ -51,17 +79,15 @@ describe('demo data shared between serverless instances', () => {
       }),
     );
     await uow.commit();
-    // คำขอถัดไปของผู้ใช้คนเดิมต้องเห็นข้อมูลหลังเวลานี้ (ปกติเว้นช่วงเหมือนคำขอ HTTP ถัดไป)
-    wroteAt = Date.now();
-    if (options.pause !== false) await sleep(60);
+    remember(target);
   }
 
-  const categoryCodes = async (target: Instance) =>
+  const categoryCodes = async (target: DatabaseInstance) =>
     (await target.request().repo(ServiceCategories).all()).map((row) => row.code).sort();
 
   beforeEach(() => {
     channel = new MemoryChannel();
-    wroteAt = undefined;
+    mark = undefined;
   });
 
   describe('database', () => {
@@ -71,7 +97,7 @@ describe('demo data shared between serverless instances', () => {
       await addCategory(page, 'one');
       expect(await categoryCodes(route)).toEqual(['one']);
 
-      // route เพิ่งตรวจรุ่นไปแล้ว: การเขียนครั้งถัดไปต้องเห็นทันทีผ่านเวลาที่ผู้ใช้เขียนล่าสุด
+      // route เพิ่งตรวจรุ่นไปแล้ว: การเขียนครั้งถัดไปต้องเห็นทันทีผ่านเครื่องหมายการเขียนล่าสุดของผู้ใช้
       await addCategory(page, 'two');
       expect(await categoryCodes(route)).toEqual(['one', 'two']);
 
@@ -85,8 +111,65 @@ describe('demo data shared between serverless instances', () => {
       const route = instance();
       await addCategory(page, 'one');
       expect(await categoryCodes(route)).toEqual(['one']);
-      await addCategory(page, 'two', { pause: false });
+      await addCategory(page, 'two');
       expect(await categoryCodes(route)).toEqual(['one', 'two']);
+      // ไม่ได้อาศัยการตรวจตามรอบเวลา: route ตรวจที่เก็บร่วมเพราะเครื่องหมายของผู้ใช้ใหม่กว่ารุ่นที่ถืออยู่
+      expect(route.snapshot.stats.adoptions).toBe(2);
+    });
+
+    it('waits for the last write of the user when the store still returns the previous version', async () => {
+      const page = instance();
+      const route = instance();
+      await addCategory(page, 'one');
+      expect(await categoryCodes(route)).toEqual(['one']);
+      const before = pointer();
+      await addCategory(page, 'two');
+      const after = pointer();
+
+      // ผู้อ่านยังได้ตัวชี้ก่อนหน้าอีกชั่วครู่ (cache กระจายค่าช้า)
+      channel.forcePointer('snapshot', before);
+      setTimeout(() => channel.forcePointer('snapshot', after), 25);
+      expect(await categoryCodes(route)).toEqual(['one', 'two']);
+      expect(route.snapshot.stats.waits).toBe(1);
+    });
+
+    it('builds a write on the last write of the user even when the store is slow to show it', async () => {
+      const page = instance();
+      const route = instance();
+      await addCategory(page, 'one');
+      expect(await categoryCodes(route)).toEqual(['one']);
+      const before = pointer();
+      await addCategory(page, 'two');
+      const after = pointer();
+
+      // คำขอถัดไปของผู้ใช้ไปถึง instance ที่ยังเห็นรุ่นก่อนหน้า แล้วเขียนทันที
+      channel.forcePointer('snapshot', before);
+      setTimeout(() => channel.forcePointer('snapshot', after), 25);
+      await addCategory(route, 'three');
+
+      // การเขียนก่อนหน้าต้องไม่ถูกทับ
+      for (const target of [page, route, instance()]) {
+        expect(await categoryCodes(target)).toEqual(['one', 'three', 'two']);
+      }
+    });
+
+    it('refuses a write, rather than replace the last write of the user, while that write stays invisible', async () => {
+      const page = instance();
+      const route = instance();
+      await addCategory(page, 'one');
+      expect(await categoryCodes(route)).toEqual(['one']);
+      const before = pointer();
+      await addCategory(page, 'two');
+      const after = pointer();
+      channel.forcePointer('snapshot', before);
+
+      // ความหมายเดียวกับ Write Gateway ที่ไม่ว่าง: ยังไม่ได้บันทึกอะไร ให้ผู้ใช้ลองใหม่
+      await expect(addCategory(route, 'three')).rejects.toMatchObject({ code: 'INTEGRATION' });
+      expect(pointer()).toEqual(before);
+
+      channel.forcePointer('snapshot', after);
+      await addCategory(route, 'three');
+      expect(await categoryCodes(page)).toEqual(['one', 'three', 'two']);
     });
 
     it('makes readers of the same instance wait for a write that is still being published', async () => {
@@ -97,10 +180,18 @@ describe('demo data shared between serverless instances', () => {
       const gate = new Promise<void>((resolve) => {
         release = resolve;
       });
+      let reached = () => {};
+      const publishing = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
       channel.beforeSet = async (key) => {
-        if (key === 'pointer:database') await gate;
+        if (key !== SNAPSHOT_POINTER_KEY) return;
+        reached();
+        await gate;
       };
-      const writing = addCategory(target, 'two', { pause: false });
+      const writing = addCategory(target, 'two');
+      // แถวใหม่อยู่ในหน่วยความจำแล้ว แต่ตัวชี้ยังไม่ถูกย้าย
+      await publishing;
       let seen: string[] | null = null;
       const reading = categoryCodes(target).then((codes) => {
         seen = codes;
@@ -126,8 +217,7 @@ describe('demo data shared between serverless instances', () => {
       const author = await loadCurrentUser(page.request(), demoUserId('teacher-sci'));
       if (!author) throw new Error('demo author was not seeded');
       const created = await createDocument(page.request(), author, 'wk07', FORM_SAMPLES.wk07);
-      wroteAt = Date.now();
-      await sleep(60);
+      remember(page);
 
       const reader = await loadCurrentUser(route.request(), demoUserId('teacher-sci'));
       if (!reader) throw new Error('demo author is not visible to the other instance');
@@ -139,12 +229,12 @@ describe('demo data shared between serverless instances', () => {
     it('publishes the initial demo data once, and new instances start from it', async () => {
       const first = instance();
       await first.storage.bulk(() => seedDemoData(first.request(), { samples: false }));
-      expect(channel.publishedVersions('database')).toBe(1);
+      expect(channel.publishedVersions('snapshot')).toBe(1);
 
       const second = instance();
       expect(await second.request().repo(Users).count()).toBe(await first.request().repo(Users).count());
       expect(second.storage.store.toJSON()).toEqual(first.storage.store.toJSON());
-      expect(channel.publishedVersions('database')).toBe(1);
+      expect(channel.publishedVersions('snapshot')).toBe(1);
     });
 
     it('adopts the data of the instance that finished preparing first', async () => {
@@ -155,7 +245,7 @@ describe('demo data shared between serverless instances', () => {
         // อีก instance เตรียมข้อมูลเสร็จและเผยแพร่ก่อน
         await fast.storage.bulk(() => seedDemoData(fast.request(), { samples: false }));
       });
-      expect(channel.publishedVersions('database')).toBe(1);
+      expect(channel.publishedVersions('snapshot')).toBe(1);
       expect(slow.storage.store.toJSON()).toEqual(fast.storage.store.toJSON());
     });
 
@@ -169,7 +259,7 @@ describe('demo data shared between serverless instances', () => {
 
       channel.dropWrites = 0;
       await target.storage.bulk(() => seedDemoData(target.request(), { samples: false }));
-      expect(channel.publishedVersions('database')).toBe(1);
+      expect(channel.publishedVersions('snapshot')).toBe(1);
       expect(await instance().request().repo(Users).count()).toBeGreaterThan(0);
     });
 
@@ -182,7 +272,7 @@ describe('demo data shared between serverless instances', () => {
         }),
       ).rejects.toThrow('seed failed');
       expect(await categoryCodes(target)).toEqual([]);
-      expect(channel.publishedVersions('database')).toBe(0);
+      expect(channel.publishedVersions('snapshot')).toBe(0);
     });
 
     it('re-applies a write on top of a version another instance published in the meantime', async () => {
@@ -191,11 +281,11 @@ describe('demo data shared between serverless instances', () => {
       await addCategory(a, 'base');
       expect(await categoryCodes(b)).toEqual(['base']);
 
-      // b อ่านตัวชี้ 2 ครั้งต่อการเขียน: ก่อนเขียน และก่อนเผยแพร่ — แทรกการเขียนของ a ที่ครั้งที่สอง
+      // b อ่านตัวชี้ 2 ครั้งก่อนย้าย: ก่อนเขียน และก่อนย้ายตัวชี้ — แทรกการเขียนของ a ที่ครั้งที่สอง
       let pointerReads = 0;
       let bHadAppliedItsWrite = false;
       channel.beforeGet = async (key) => {
-        if (key !== 'pointer:database') return;
+        if (key !== SNAPSHOT_POINTER_KEY) return;
         pointerReads += 1;
         if (pointerReads === 2) {
           channel.beforeGet = null;
@@ -222,7 +312,7 @@ describe('demo data shared between serverless instances', () => {
       let pointerReads = 0;
       let overtaken = 0;
       channel.beforeGet = async (key) => {
-        if (key !== 'pointer:database') return;
+        if (key !== SNAPSHOT_POINTER_KEY) return;
         pointerReads += 1;
         if (pointerReads % 2 === 0) {
           const hook = channel.beforeGet;
@@ -341,6 +431,97 @@ describe('demo data shared between serverless instances', () => {
       ).toMatchObject({ id: item.id });
     });
 
+    it('receives the file on an instance that still sees the version from before the session was opened', async () => {
+      const page = instance();
+      const route = instance();
+      const folder = await page.drive.createFolder({ name: 'คำร้อง', parentId: page.drive.rootFolderId });
+      expect(await route.drive.getItem(folder.id)).not.toBeNull();
+      const before = pointer();
+      const session = await page.drive.createUploadSession({ ...upload(PDF_BYTES.byteLength), parentId: folder.id });
+      const after = pointer();
+      const sessionId = session.uploadUrl.split('/').pop() as string;
+
+      // เบราว์เซอร์ส่งไฟล์ทันทีหลังเปิด session แต่ instance ที่รับไฟล์ยังอ่านได้ตัวชี้ก่อนหน้า
+      channel.forcePointer('snapshot', before);
+      setTimeout(() => channel.forcePointer('snapshot', after), 25);
+      expect(await route.drive.peekSession(sessionId)).toEqual({ size: PDF_BYTES.byteLength, fileId: 'file-1' });
+      const item = await route.drive.receiveSessionUpload(sessionId, PDF_BYTES);
+
+      expect(await page.drive.getItem(item.id)).toMatchObject({ parentId: folder.id, sha256: item.sha256 });
+      expect(await read(page, item.id)).toEqual(PDF_BYTES);
+    });
+
+    it('completes an upload while every write takes a moment to become readable', async () => {
+      channel.lagMs = 12;
+      const page = instance();
+      const route = instance();
+      const folder = await page.drive.createFolder({ name: 'คำร้อง', parentId: page.drive.rootFolderId });
+      const session = await page.drive.createUploadSession({ ...upload(PDF_BYTES.byteLength), parentId: folder.id });
+      const sessionId = session.uploadUrl.split('/').pop() as string;
+      const item = await route.drive.receiveSessionUpload(sessionId, PDF_BYTES);
+      await addCategory(page, 'after-upload');
+
+      for (const target of [page, route, instance()]) {
+        expect(await target.drive.getItem(item.id)).toMatchObject({ parentId: folder.id, sha256: item.sha256 });
+        expect(await read(target, item.id)).toEqual(PDF_BYTES);
+        expect(await categoryCodes(target)).toEqual(['after-upload']);
+      }
+    });
+
+    it('keeps the files when an instance that has not used the file store writes data', async () => {
+      const page = instance();
+      const root = page.drive.rootFolderId;
+      const item = await page.drive.uploadFile({
+        name: 'a.pdf',
+        parentId: root,
+        mimeType: 'application/pdf',
+        data: PDF_BYTES,
+        appProperties: { key: 'kept' },
+      });
+
+      // instance นี้เผยแพร่ข้อมูลทั้งชุดต่อ โดยไม่รู้จักสารบัญไฟล์
+      const other = databaseOnly();
+      await addCategory(other, 'from-other');
+
+      const fresh = instance();
+      expect(await categoryCodes(fresh)).toEqual(['from-other']);
+      expect(await fresh.drive.findChildByProperty(root, 'key', 'kept')).toMatchObject({ id: item.id });
+      expect(await read(fresh, item.id)).toEqual(PDF_BYTES);
+      expect(await read(page, item.id)).toEqual(PDF_BYTES);
+    });
+
+    it('keeps the rows and the files when two instances change one each at the same time', async () => {
+      const a = instance();
+      const b = instance();
+      const root = a.drive.rootFolderId;
+      await addCategory(a, 'base');
+      expect(await categoryCodes(b)).toEqual(['base']);
+
+      // b กำลังจะเผยแพร่แถวใหม่ ขณะที่ a จัดเก็บไฟล์และเผยแพร่ไปก่อน
+      let pointerReads = 0;
+      let stored = '';
+      channel.beforeGet = async (key) => {
+        if (key !== SNAPSHOT_POINTER_KEY) return;
+        pointerReads += 1;
+        if (pointerReads === 2) {
+          channel.beforeGet = null;
+          const item = await a.drive.uploadFile({
+            name: 'a.pdf',
+            parentId: root,
+            mimeType: 'application/pdf',
+            data: PDF_BYTES,
+          });
+          stored = item.id;
+        }
+      };
+      await addCategory(b, 'from-b');
+
+      for (const target of [a, b, instance()]) {
+        expect(await categoryCodes(target)).toEqual(['base', 'from-b']);
+        expect(await read(target, stored)).toEqual(PDF_BYTES);
+      }
+    });
+
     it('keeps a large file intact across instances', async () => {
       const page = instance();
       const route = instance();
@@ -400,10 +581,10 @@ describe('demo data shared between serverless instances', () => {
       await a.drive.createFolder({ name: 'เดิม', parentId: root, appProperties: { key: 'base' } });
       expect(await b.drive.findChildByProperty(root, 'key', 'base')).not.toBeNull();
 
-      // b อ่านตัวชี้ 2 ครั้งต่อการแก้: ก่อนแก้ และก่อนเผยแพร่ — แทรกการแก้ของ a ที่ครั้งที่สอง
+      // b อ่านตัวชี้ 2 ครั้งก่อนย้าย: ก่อนแก้ และก่อนย้ายตัวชี้ — แทรกการแก้ของ a ที่ครั้งที่สอง
       let pointerReads = 0;
       channel.beforeGet = async (key) => {
-        if (key !== 'pointer:drive-index') return;
+        if (key !== SNAPSHOT_POINTER_KEY) return;
         pointerReads += 1;
         if (pointerReads === 2) {
           channel.beforeGet = null;

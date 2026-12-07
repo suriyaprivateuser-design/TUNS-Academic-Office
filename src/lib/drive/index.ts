@@ -4,25 +4,28 @@
 import 'server-only';
 import { getDataDriver, getGoogleWorkspaceStatus, getLocalDataDir } from '@/lib/env';
 import { AppError } from '@/lib/errors';
-import { getDemoSharedBlobs, getGoogleApiClient } from '@/lib/storage';
-import type { SharedBlobStore } from '@/lib/storage/shared-state';
+import { getDemoSharedSnapshot, getGoogleApiClient } from '@/lib/storage';
+import { getMinFreshAt, markWrite } from '@/lib/storage/freshness';
+import type { SharedSnapshot } from '@/lib/storage/shared-snapshot';
 import { GoogleDriveAdapter } from './google-drive';
 import { LocalDriveAdapter } from './local-drive';
 import type { DriveAdapter } from './types';
 
 interface DriveGlobals {
-  __tunsDrive?: { key: string; adapter: DriveAdapter; shared?: SharedBlobStore | null };
+  __tunsDrive?: { key: string; adapter: DriveAdapter; shared?: SharedSnapshot | null };
 }
 
 const globals = globalThis as typeof globalThis & DriveGlobals;
 
 export function getDrive(): DriveAdapter {
   if (getDataDriver() === 'local') {
-    const shared = getDemoSharedBlobs();
+    const shared = getDemoSharedSnapshot();
     const dataDir = getLocalDataDir();
     const key = shared ? 'local:shared' : `local:${dataDir ?? ':memory:'}`;
     if (globals.__tunsDrive?.key !== key || globals.__tunsDrive.shared !== shared) {
-      globals.__tunsDrive = { key, shared, adapter: new LocalDriveAdapter(dataDir, shared) };
+      // สารบัญไฟล์อยู่ใน snapshot เดียวกับฐานข้อมูล จึงใช้เครื่องหมายการเขียนล่าสุดของผู้ใช้ชุดเดียวกัน
+      const adapter = new LocalDriveAdapter(dataDir, shared, shared ? { minFreshAt: getMinFreshAt, markWrite } : null);
+      globals.__tunsDrive = { key, shared, adapter };
     }
     return globals.__tunsDrive.adapter;
   }

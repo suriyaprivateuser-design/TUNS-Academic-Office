@@ -1,10 +1,10 @@
-import { after, type NextRequest } from 'next/server';
+import type { NextRequest } from 'next/server';
+import { runAfterResponse } from '@/lib/after-response';
 import { getCurrentUser } from '@/lib/auth/session';
 import { contentDisposition, errorCodeResponse, errorResponse } from '@/lib/http';
 import { renderAcademicForm } from '@/lib/pdf/academic-forms';
 import { RATE_LIMITS, checkRateLimit } from '@/lib/security/rate-limit';
-import { getStorage } from '@/lib/storage';
-import { Db, getDb } from '@/repositories/db';
+import { getDb } from '@/repositories/db';
 import { getDocumentPdfData } from '@/services/academic-form-pdf';
 
 export const dynamic = 'force-dynamic';
@@ -28,9 +28,9 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
     if (!isDraftPreview) {
       // บันทึกหลังส่งคำตอบ เพื่อไม่หน่วงการเปิดเอกสาร
       const actorId = user.id;
-      after(async () => {
+      await runAfterResponse(async () => {
         try {
-          const uow = new Db(getStorage()).unitOfWork({ action: 'documents.exportPdf', actorId });
+          const uow = getDb().unitOfWork({ action: 'documents.exportPdf', actorId });
           uow.audit({
             action: 'documents.exportPdf',
             category: 'export',

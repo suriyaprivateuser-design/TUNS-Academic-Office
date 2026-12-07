@@ -158,8 +158,8 @@ export class UnitOfWork {
       sequences: this.sequences.length > 0 ? this.sequences : undefined,
       data: Object.keys(this.resultData).length > 0 ? this.resultData : undefined,
     };
-    const result = await this.db.storage.commit(operation);
-    await markWrite();
+    const result = await this.db.storage.commit(operation, { minFreshAt: await this.db.minFreshAt() });
+    await markWrite(this.db.storage.writeMark?.() ?? Date.now());
     return result;
   }
 }
@@ -176,13 +176,16 @@ export class Db {
   repo<T extends TableDef>(table: T): Repository<T> {
     let repository = this.repositories.get(table.key);
     if (!repository) {
-      repository = new Repository(table, this.storage, () => {
-        this.freshness ??= this.readFreshness();
-        return this.freshness;
-      }) as Repository<TableDef>;
+      repository = new Repository(table, this.storage, () => this.minFreshAt()) as Repository<TableDef>;
       this.repositories.set(table.key, repository);
     }
     return repository as unknown as Repository<T>;
+  }
+
+  /** เครื่องหมายการเขียนล่าสุดของผู้ใช้ ณ ต้นคำขอ (อ่านครั้งเดียวต่อคำขอ) */
+  minFreshAt(): Promise<number | undefined> {
+    this.freshness ??= this.readFreshness();
+    return this.freshness;
   }
 
   unitOfWork(meta: OperationMeta, now?: Date): UnitOfWork {

@@ -1,10 +1,10 @@
-import { after, type NextRequest } from 'next/server';
+import type { NextRequest } from 'next/server';
+import { runAfterResponse } from '@/lib/after-response';
 import { getCurrentUser } from '@/lib/auth/session';
 import { contentDisposition, errorCodeResponse, errorResponse } from '@/lib/http';
 import { renderClassLeaveLetter } from '@/lib/pdf/class-leave-letter';
 import { RATE_LIMITS, checkRateLimit } from '@/lib/security/rate-limit';
-import { getStorage } from '@/lib/storage';
-import { Db, getDb } from '@/repositories/db';
+import { getDb } from '@/repositories/db';
 import { getLetterData } from '@/services/class-leave-letter';
 
 export const dynamic = 'force-dynamic';
@@ -28,9 +28,9 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
     if (!data.isDraftPreview) {
       // การส่งออกเอกสารที่มีข้อมูลนักเรียน: บันทึกหลังส่งคำตอบ เพื่อไม่หน่วงการเปิดเอกสาร
       const actorId = user.id;
-      after(async () => {
+      await runAfterResponse(async () => {
         try {
-          const uow = new Db(getStorage()).unitOfWork({ action: 'classLeave.exportPdf', actorId });
+          const uow = getDb().unitOfWork({ action: 'classLeave.exportPdf', actorId });
           uow.audit({
             action: 'classLeave.exportPdf',
             category: 'export',

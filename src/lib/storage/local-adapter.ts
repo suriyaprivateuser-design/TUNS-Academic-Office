@@ -7,19 +7,18 @@
  * ที่เก็บมี 3 แบบ:
  *   1. หน่วยความจำอย่างเดียว (LOCAL_DATA_DIR ว่าง) — การทดสอบอัตโนมัติ
  *   2. ไฟล์ JSON ใน LOCAL_DATA_DIR — Development บนเครื่องเดียว process เดียว
- *   3. สถานะร่วม (SharedBlobStore) — เว็บสาธิตบนโฮสต์ serverless ที่หน้าเว็บกับ route ต่าง ๆ
- *      ทำงานคนละ instance: ทุก instance ดึงรุ่นล่าสุดก่อนอ่าน และเผยแพร่รุ่นใหม่หลังเขียน
+ *   3. สถานะร่วม (SharedSnapshot) — เว็บสาธิตบนโฮสต์ serverless ที่หน้าเว็บกับ route ต่าง ๆ
+ *      ทำงานคนละ instance: ทุก instance รับรุ่นล่าสุดก่อนอ่าน และเผยแพร่รุ่นใหม่หลังเขียน
  *
  * ข้อจำกัดที่ต้องรู้:
  *   - แบบ 1–2 serialize คำสั่งเขียนด้วยการที่ `executeCommit` เป็น synchronous ใน process เดียว
- *   - แบบ 3 ไม่มีตัวล็อกกลาง: ตรวจรุ่นก่อนเผยแพร่และทำซ้ำเมื่อชนกัน ซึ่งพอสำหรับเว็บสาธิตเท่านั้น
+ *   - แบบ 3 ไม่มีตัวล็อกกลาง: ดูกติกาและข้อจำกัดใน shared-snapshot.ts ซึ่งพอสำหรับเว็บสาธิตเท่านั้น
  *   - ทั้งหมดไม่ใช่กลไกสำหรับ Production (Production ใช้ LockService ของ Apps Script — ดู apps-script/)
  */
 import 'server-only';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { AppError } from '@/lib/errors';
 import { ALL_DATABASES, ALL_TABLES } from '@/schemas/database';
 import { gatewayFailureToError } from './errors';
 import {
@@ -31,8 +30,9 @@ import {
   type WriteOperation,
 } from './gateway-core';
 import { headerOf } from './serialization';
-import type { SharedBlobStore } from './shared-state';
+import type { SharedSnapshot, SnapshotMessages } from './shared-snapshot';
 import type {
+  CommitOptions,
   EnsureSchemaResult,
   ReadOptions,
   StorageAdapter,
@@ -41,45 +41,28 @@ import type {
 } from './types';
 
 const DB_FILE = 'local-db.json';
-const DB_BLOB = 'database';
-const HEALTH_BLOB = 'health-check';
+/** ชื่อส่วนของฐานข้อมูลใน snapshot ร่วม */
+const SNAPSHOT_PART = 'database';
 
-/** ระยะห่างสูงสุดระหว่างการตรวจรุ่นของสถานะร่วม */
-const CHECK_INTERVAL_MS = 500;
-/** หลังผู้ใช้เขียนข้อมูล ให้ตรวจถี่ขึ้นแต่ไม่ถี่กว่านี้ */
-const FORCED_CHECK_GAP_MS = 50;
-/** เผื่อนาฬิกาของแต่ละ instance ไม่ตรงกัน */
-const CLOCK_SKEW_MS = 2_000;
-const MAX_COMMIT_ATTEMPTS = 3;
-/** instance ใหม่ตรวจซ้ำก่อนสรุปว่ายังไม่มีข้อมูล (ที่เก็บร่วมคืน null เมื่ออ่านไม่สำเร็จด้วย) */
-const COLD_START_ATTEMPTS = 3;
-const COLD_START_DELAY_MS = 120;
+const SHARED_MESSAGES: SnapshotMessages = {
+  busy: 'ระบบกำลังบันทึกรายการอื่นอยู่ กรุณาลองใหม่อีกครั้งในอีกสักครู่',
+  failed: 'บันทึกข้อมูลสาธิตลงที่เก็บร่วมไม่สำเร็จ กรุณาลองใหม่อีกครั้ง',
+};
 
 const env: GatewayEnv = {
   sha256Hex: (text) => createHash('sha256').update(text, 'utf8').digest('hex'),
 };
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+type CommitOutcome = { result: CommitSuccess } | { failure: unknown };
 
 export class LocalStorageAdapter implements StorageAdapter {
   readonly kind = 'local' as const;
   readonly store: MemoryTableStore;
   private readonly snapshots = new Map<string, TableSnapshot>();
   private readonly filePath: string | null;
-  private readonly shared: SharedBlobStore | null;
-  /** รุ่นของสถานะร่วมที่ข้อมูลในหน่วยความจำตรงกันอยู่ (null = ยังไม่เคยโหลดหรือเผยแพร่) */
-  private sharedVersion: string | null = null;
-  /** มีการเขียนในหน่วยความจำที่ยังไม่ได้เผยแพร่ */
-  private unpublished = false;
-  private lastCheckedAt = 0;
-  /** instance ใหม่ตรวจที่เก็บร่วมซ้ำหลายครั้งเพียงรอบแรกรอบเดียว */
-  private coldStartChecked = false;
-  private queue: Promise<unknown> = Promise.resolve();
-  private bulkDepth = 0;
+  private readonly shared: SharedSnapshot | null;
 
-  constructor(dataDir: string | null, shared: SharedBlobStore | null = null) {
+  constructor(dataDir: string | null, shared: SharedSnapshot | null = null) {
     this.shared = shared;
     // สถานะร่วมไม่ใช้ไฟล์ในเครื่อง: ดิสก์ของแต่ละ instance ไม่ได้ใช้ร่วมกัน
     this.filePath = dataDir && !shared ? path.resolve(dataDir, DB_FILE) : null;
@@ -90,6 +73,14 @@ export class LocalStorageAdapter implements StorageAdapter {
     this.store = new MemoryTableStore(initial);
     this.ensureSchemaSync();
     this.store.onChange = () => this.persist();
+    shared?.attach(SNAPSHOT_PART, {
+      export: () => this.store.toJSON(),
+      import: (data) => {
+        this.store.load((data ?? {}) as MemoryData);
+        this.snapshots.clear();
+        this.ensureSchemaSync();
+      },
+    });
   }
 
   /** true เมื่อเพิ่งสร้างฐานข้อมูลใหม่ (ยังไม่มีไฟล์เดิม) */
@@ -127,7 +118,7 @@ export class LocalStorageAdapter implements StorageAdapter {
   }
 
   async readTable(table: string, options?: ReadOptions): Promise<TableSnapshot> {
-    if (this.shared && this.bulkDepth === 0) await this.refresh(options?.minFreshAt);
+    if (this.shared) await this.shared.refresh(options?.minFreshAt);
     const cached = this.snapshots.get(table);
     if (cached) return cached;
     const data = this.store.snapshot(table);
@@ -142,9 +133,30 @@ export class LocalStorageAdapter implements StorageAdapter {
     return snapshot;
   }
 
-  async commit(operation: WriteOperation): Promise<CommitSuccess> {
+  async commit(operation: WriteOperation, options?: CommitOptions): Promise<CommitSuccess> {
     if (!this.shared) return this.apply(operation);
-    return this.exclusive(() => this.commitShared(operation));
+    // คำสั่งที่ล้มเหลวกลางทางอาจเขียนไปแล้วบางฐานข้อมูล (เหมือน Google Sheets จริง): ส่วนที่เขียนแล้วต้องเผยแพร่
+    // ให้ทุก instance เห็นตรงกัน จึงส่งความล้มเหลวกลับเป็นค่า ไม่โยนออกจากงานแก้
+    const outcome = await this.shared.write<CommitOutcome>(
+      () => {
+        try {
+          return { result: this.apply(operation) };
+        } catch (failure) {
+          return { failure };
+        }
+      },
+      { minStamp: options?.minFreshAt, messages: SHARED_MESSAGES },
+    );
+    if ('failure' in outcome) throw outcome.failure;
+    return outcome.result;
+  }
+
+  /**
+   * ค่าที่ต้องจำไว้กับผู้ใช้หลังเขียนสำเร็จ (ดู freshness.ts): ในโหมดสถานะร่วมคือเลขลำดับของรุ่นที่มีการเขียนนั้น
+   * คำขอถัดไปของผู้ใช้จะรอจน instance ที่รับคำขอถือรุ่นที่ใหม่อย่างน้อยเท่านี้
+   */
+  writeMark(): number | undefined {
+    return this.shared?.stamp;
   }
 
   /**
@@ -153,28 +165,7 @@ export class LocalStorageAdapter implements StorageAdapter {
    * ถ้างานล้มเหลวหรือเผยแพร่ไม่สำเร็จ ข้อมูลที่เขียนค้างในหน่วยความจำจะถูกทิ้ง (ผู้เรียกทำงานนั้นซ้ำได้)
    */
   async bulk<T>(work: () => Promise<T>): Promise<T> {
-    if (!this.shared) return work();
-    this.bulkDepth += 1;
-    let succeeded = false;
-    try {
-      const value = await work();
-      succeeded = true;
-      return value;
-    } finally {
-      this.bulkDepth -= 1;
-      if (this.bulkDepth === 0 && this.unpublished) {
-        await this.exclusive(async () => {
-          if (!succeeded) return this.discardLocal();
-          try {
-            await this.publishBulk();
-          } catch (error) {
-            // เผยแพร่ไม่สำเร็จ: ทิ้งข้อมูลที่เตรียมไว้ เพื่อไม่ให้ instance นี้ให้บริการด้วยข้อมูลที่ instance อื่นไม่เห็น
-            this.discardLocal();
-            throw error;
-          }
-        });
-      }
-    }
+    return this.shared ? this.shared.bulk(work, SHARED_MESSAGES) : work();
   }
 
   async health(): Promise<StorageHealth> {
@@ -182,27 +173,21 @@ export class LocalStorageAdapter implements StorageAdapter {
     const users = this.store.snapshot('master.Users');
     const tables = this.store.tableNames().length;
     if (this.shared) {
-      const label = this.shared.channel.label;
-      let ok = users !== null;
+      // ตรวจการเขียน–อ่านจริงกับที่เก็บร่วม
+      const shared = await this.shared.health();
+      const label = String(shared.details.shared);
       let message = `ที่เก็บข้อมูลสาธิตที่ทุก instance ใช้ร่วมกัน (${label}) — ไม่ใช่ Google Sheets และข้อมูลหมดอายุได้`;
-      if (!this.shared.channel.isShared()) {
-        ok = false;
+      if (shared.reason === 'not-shared') {
         message = `ใช้ ${label} ในสภาพแวดล้อมนี้ไม่ได้ ข้อมูลสาธิตจึงอยู่ในหน่วยความจำของแต่ละ instance และอาจไม่ตรงกัน`;
-      } else {
-        try {
-          // ตรวจการเขียน–อ่านจริง (การเขียนของ SharedBlobStore อ่านกลับมายืนยันเสมอ)
-          await this.shared.write(HEALTH_BLOB, new TextEncoder().encode(String(startedAt)));
-        } catch {
-          ok = false;
-          message = `เขียน–อ่านที่เก็บข้อมูลสาธิตร่วม (${label}) ไม่สำเร็จ ข้อมูลของแต่ละ instance อาจไม่ตรงกัน`;
-        }
+      } else if (shared.reason === 'write-failed') {
+        message = `เขียน–อ่านที่เก็บข้อมูลสาธิตร่วม (${label}) ไม่สำเร็จ ข้อมูลของแต่ละ instance อาจไม่ตรงกัน`;
       }
       return {
-        ok,
+        ok: shared.ok && users !== null,
         kind: this.kind,
         message,
         latencyMs: Date.now() - startedAt,
-        details: { tables, persisted: false, shared: label, published: this.sharedVersion !== null },
+        details: { tables, persisted: false, ...shared.details },
       };
     }
     return {
@@ -225,152 +210,5 @@ export class LocalStorageAdapter implements StorageAdapter {
     for (const table of result.touched) this.snapshots.delete(table);
     this.snapshots.delete('system.OperationLogs');
     return result;
-  }
-
-  // ---------------------------------------------------------------------------------------------
-  // โหมดสถานะร่วม
-  // ---------------------------------------------------------------------------------------------
-
-  /**
-   * งานที่แตะสถานะร่วมของ instance นี้ทำทีละงาน (มี await คั่นระหว่างดึง–เขียน–เผยแพร่)
-   * การอ่านก็เข้าคิวเดียวกัน: ผู้อ่านจึงไม่เห็นข้อมูลที่ยังเผยแพร่ไม่เสร็จ และการดึงรุ่นใหม่ไม่แทรกกลางคำสั่งเขียน
-   */
-  private exclusive<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(task, task);
-    this.queue = run.catch(() => undefined);
-    return run;
-  }
-
-  /** ก่อนอ่าน: รอคำสั่งเขียนที่ค้างอยู่ แล้วดึงรุ่นล่าสุดเมื่อถึงเวลาตรวจ */
-  private refresh(minFreshAt?: number): Promise<void> {
-    return this.exclusive(async () => {
-      if (this.isCheckDue(minFreshAt)) await this.pull();
-    });
-  }
-
-  private isCheckDue(minFreshAt?: number): boolean {
-    const sinceLast = Date.now() - this.lastCheckedAt;
-    if (sinceLast >= CHECK_INTERVAL_MS) return true;
-    if (minFreshAt === undefined) return false;
-    // ผู้ใช้เพิ่งเขียนข้อมูล (อาจเกิดบน instance อื่น) หลังการตรวจครั้งล่าสุด: ต้องตรวจใหม่ทันที
-    if (this.lastCheckedAt <= minFreshAt) return true;
-    // นาฬิกาของแต่ละ instance อาจไม่ตรงกัน: ตรวจซ้ำเป็นระยะจนพ้นช่วงเผื่อ
-    return this.lastCheckedAt < minFreshAt + CLOCK_SKEW_MS && sinceLast >= FORCED_CHECK_GAP_MS;
-  }
-
-  /**
-   * โหลดรุ่นล่าสุดของสถานะร่วมเมื่อรุ่นต่างจากที่ถืออยู่ (การเขียนที่ยังไม่เผยแพร่ของ instance นี้จะถูกแทนที่)
-   * เรียกภายใน exclusive เท่านั้น
-   */
-  private async pull(): Promise<void> {
-    const shared = this.shared;
-    if (!shared) return;
-    const startedAt = Date.now();
-    // ที่เก็บร่วมคืน null เมื่ออ่านไม่สำเร็จด้วย: instance ใหม่จึงลองซ้ำก่อนสรุปว่ายังไม่มีข้อมูล
-    const neverSynced = this.sharedVersion === null && !this.unpublished && !this.coldStartChecked;
-    const attempts = neverSynced ? COLD_START_ATTEMPTS : 1;
-    for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      if (attempt > 1) await delay(COLD_START_DELAY_MS);
-      const pointer = await shared.head(DB_BLOB);
-      if (pointer === null) continue;
-      if (pointer.version === this.sharedVersion) break;
-      const payload = await shared.read(DB_BLOB, pointer);
-      // ชิ้นส่วนหายจากที่เก็บร่วม: ใช้ข้อมูลในหน่วยความจำต่อ การเขียนครั้งถัดไปจะเผยแพร่รุ่นใหม่
-      if (payload === null) continue;
-      this.store.load(JSON.parse(Buffer.from(payload).toString('utf8')) as MemoryData);
-      this.snapshots.clear();
-      this.ensureSchemaSync();
-      this.sharedVersion = pointer.version;
-      this.unpublished = false;
-      break;
-    }
-    this.coldStartChecked = true;
-    this.lastCheckedAt = startedAt;
-  }
-
-  private async commitShared(operation: WriteOperation): Promise<CommitSuccess> {
-    const shared = this.shared as SharedBlobStore;
-    if (this.bulkDepth > 0) {
-      const writesBefore = this.store.writeCount;
-      try {
-        return this.apply(operation);
-      } finally {
-        if (this.store.writeCount !== writesBefore) this.unpublished = true;
-      }
-    }
-    for (let attempt = 1; ; attempt += 1) {
-      await this.pull();
-      const base = this.sharedVersion;
-      // สำเนาก่อนเขียน: ถ้าเผยแพร่ไม่สำเร็จต้องย้อนกลับ เพื่อไม่ให้ instance นี้ถือข้อมูลที่ที่อื่นไม่เห็น
-      const before = JSON.stringify(this.store.toJSON());
-      const writesBefore = this.store.writeCount;
-      let result: CommitSuccess | null = null;
-      let failure: unknown = null;
-      try {
-        result = this.apply(operation);
-      } catch (error) {
-        failure = error;
-      }
-      if (this.store.writeCount !== writesBefore) {
-        const current = await shared.head(DB_BLOB);
-        if (current !== null && current.version !== base) {
-          // instance อื่นเผยแพร่รุ่นใหม่ระหว่างนี้: ย้อนกลับ แล้วทำซ้ำบนข้อมูลล่าสุด
-          this.restore(before);
-          if (attempt < MAX_COMMIT_ATTEMPTS) continue;
-          // ความหมายเดียวกับ LOCK_TIMEOUT ของ Write Gateway จริง: ยังไม่ได้บันทึกอะไร ให้ผู้ใช้ลองใหม่
-          // (ไม่ใช้ CONFLICT ซึ่งผู้เรียกตีความว่า “มีผู้อื่นบันทึกแถวเดียวกันไปแล้ว”)
-          throw new AppError('INTEGRATION', 'ระบบกำลังบันทึกรายการอื่นอยู่ กรุณาลองใหม่อีกครั้งในอีกสักครู่');
-        }
-        try {
-          await this.publish();
-        } catch (error) {
-          this.restore(before);
-          throw error;
-        }
-      }
-      if (failure) throw failure;
-      return result as CommitSuccess;
-    }
-  }
-
-  private restore(serialized: string): void {
-    this.store.load(JSON.parse(serialized) as MemoryData);
-    this.snapshots.clear();
-    this.lastCheckedAt = 0;
-  }
-
-  private async publish(): Promise<void> {
-    const shared = this.shared as SharedBlobStore;
-    const payload = new TextEncoder().encode(JSON.stringify(this.store.toJSON()));
-    try {
-      const pointer = await shared.write(DB_BLOB, payload);
-      this.sharedVersion = pointer.version;
-      this.unpublished = false;
-      this.lastCheckedAt = Date.now();
-    } catch (error) {
-      this.lastCheckedAt = 0;
-      throw new AppError('INTEGRATION', 'บันทึกข้อมูลสาธิตลงที่เก็บร่วมไม่สำเร็จ กรุณาลองใหม่อีกครั้ง', {
-        cause: error,
-      });
-    }
-  }
-
-  private async publishBulk(): Promise<void> {
-    const shared = this.shared as SharedBlobStore;
-    const current = await shared.head(DB_BLOB);
-    if (current !== null && current.version !== this.sharedVersion) {
-      await this.pull();
-      if (!this.unpublished) return;
-    }
-    await this.publish();
-  }
-
-  private discardLocal(): void {
-    this.store.load({});
-    this.snapshots.clear();
-    this.ensureSchemaSync();
-    this.sharedVersion = null;
-    this.unpublished = false;
-    this.lastCheckedAt = 0;
   }
 }

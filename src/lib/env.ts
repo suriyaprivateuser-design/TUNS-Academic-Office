@@ -74,6 +74,14 @@ export function getDemoSharedScope(): string {
   return read('VERCEL_DEPLOYMENT_ID') ?? read('VERCEL_GIT_COMMIT_SHA') ?? 'default';
 }
 
+/**
+ * DEMO_SHARED_STATE_LOG=verbose — บันทึกตัวเลขการทำงานปกติของที่เก็บข้อมูลสาธิตร่วมลง log ด้วย
+ * (ค่าเริ่มต้นบันทึกเฉพาะเหตุการณ์ผิดปกติ) ใช้ตอนตรวจว่าทุก instance เห็นข้อมูลตรงกันจริง
+ */
+export function isDemoSharedStateVerbose(): boolean {
+  return read('DEMO_SHARED_STATE_LOG') === 'verbose';
+}
+
 export function getAppUrl(): string {
   return read('APP_URL') ?? read('AUTH_URL') ?? 'http://localhost:3000';
 }

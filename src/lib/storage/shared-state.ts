@@ -5,13 +5,17 @@
  * มีหน่วยความจำกับ /tmp ของตัวเอง ที่เก็บข้อมูล local ซึ่งออกแบบมาสำหรับ process เดียวจึงเห็นข้อมูลไม่ตรงกัน
  * (เช่น สร้างเอกสารจากหน้าเว็บแล้ว route ที่ออก PDF หาเอกสารไม่พบ)
  *
- * ไฟล์นี้ให้ที่เก็บ blob แบบมีรุ่น (version) บนช่องทางที่ทุก instance เข้าถึงร่วมกันได้ เพื่อให้ LocalStorageAdapter
- * และ LocalDriveAdapter เผยแพร่/ดึงสถานะล่าสุดระหว่างกัน
+ * ไฟล์นี้ให้ที่เก็บ blob บนช่องทางที่ทุก instance เข้าถึงร่วมกันได้ ส่วนการจัดลำดับรุ่นและการดึง/เผยแพร่
+ * อยู่ใน shared-snapshot.ts
  *
  * ขอบเขต: ใช้กับ Demo Data เท่านั้น ไม่ใช่ฐานข้อมูลของระบบจริง (ระบบจริงใช้ Google Sheets + Google Drive)
- *   - ช่องทางที่ใช้บน Vercel คือ Runtime Cache ซึ่งเป็น cache: ค่าหายได้ทุกเมื่อ และไคลเอนต์ของมัน
- *     “ล้มเหลวแบบเงียบ” (อ่านไม่สำเร็จ = null, เขียนไม่สำเร็จ = ไม่แจ้ง) การเขียนทุกครั้งจึงอ่านกลับมายืนยัน
- *   - ไม่มี compare-and-set: การเขียนพร้อมกันจากหลาย instance อาจทับกันได้ ผู้เรียกลดโอกาสด้วยการตรวจรุ่นก่อนเขียน
+ *
+ * ช่องทางที่ใช้บน Vercel คือ Runtime Cache ซึ่งเป็น cache ไม่ใช่ฐานข้อมูล สิ่งที่ต้องรับมือ:
+ *   - ค่าหายได้ทุกเมื่อ และไคลเอนต์ “ล้มเหลวแบบเงียบ” (อ่านไม่สำเร็จ = null, เขียนไม่สำเร็จ = ไม่แจ้ง)
+ *   - ค่าที่เพิ่งเขียนอาจยังอ่านไม่เห็นทันที และการอ่านคีย์ที่ถูกเขียนทับอาจได้ค่าก่อนหน้าอยู่ชั่วครู่
+ *   - ไม่มี compare-and-set
+ * จึงออกแบบให้ (1) เนื้อหาทุกรุ่นอยู่ในคีย์ที่เขียนครั้งเดียว ไม่ถูกเขียนทับ (2) มีคีย์เดียวที่ถูกเขียนทับคือตัวชี้
+ * ซึ่งมีเลขลำดับ (stamp) ให้ผู้อ่านรู้ว่าค่าที่อ่านได้เก่ากว่าที่ตนมีหรือไม่ (3) การเขียนทุกครั้งอ่านกลับมายืนยัน
  */
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
@@ -28,14 +32,26 @@ export interface SharedStateChannel {
   set(key: string, value: string): Promise<void>;
 }
 
-export interface BlobPointer {
-  /** รหัสรุ่นของ blob (เปลี่ยนทุกครั้งที่เขียน) */
+/** เนื้อหาหนึ่งรุ่นของ blob — ชิ้นส่วนของรุ่นอยู่ในคีย์ที่เขียนครั้งเดียว */
+export interface BlobRef {
+  /** รหัสรุ่น (ไม่ซ้ำกันทุกครั้งที่เขียน) */
   readonly version: string;
   readonly chunks: number;
   /** ขนาดก่อนบีบอัด (ไบต์) */
   readonly bytes: number;
   /** sha256 ของเนื้อหาก่อนบีบอัด */
   readonly sha256: string;
+}
+
+/** ตัวชี้รุ่นล่าสุดของ blob */
+export interface BlobPointer extends BlobRef {
+  /** เลขลำดับของรุ่น — มากกว่าคือใหม่กว่า (เวลาเป็น ms ที่ไม่ย้อนกลับ) */
+  readonly stamp: number;
+  /**
+   * รหัสรุ่นก่อนหน้าที่รุ่นนี้ต่อยอดมา (ใกล้สุดก่อน) — ใช้แยก “รุ่นที่ต่อจากของเรา”
+   * ออกจาก “รุ่นที่ instance อื่นเผยแพร่พร้อมกันโดยไม่เห็นของเรา”
+   */
+  readonly lineage: readonly string[];
 }
 
 export class SharedStateError extends Error {
@@ -45,10 +61,26 @@ export class SharedStateError extends Error {
   }
 }
 
+/** เหตุการณ์สำหรับวินิจฉัยพฤติกรรมของที่เก็บร่วม (ไม่มีข้อมูลของผู้ใช้) */
+export type SharedStateEventSink = (
+  event: string,
+  data: Record<string, string | number | boolean | null>,
+) => void;
+
+export interface BlobStoreOptions {
+  /** ระยะรอก่อนอ่านกลับแต่ละรอบ (ms) — รอบแรกต้องเป็น 0 */
+  confirmDelaysMs?: readonly number[];
+  /** รอบที่เขียนซ้ำเมื่อยังอ่านไม่เห็น เผื่อการเขียนครั้งก่อนถูกทิ้ง */
+  rewriteRounds?: readonly number[];
+  onEvent?: SharedStateEventSink;
+}
+
 /** จำนวนอักขระ base64 ต่อชิ้น — เล็กกว่าขีดจำกัดขนาดรายการของ cache ทั่วไปมาก */
 const CHUNK_CHARS = 240_000;
-const VERIFY_ATTEMPTS = 3;
-const VERIFY_DELAY_MS = 60;
+/** รวมประมาณ 2.4 วินาที */
+const CONFIRM_DELAYS_MS = [0, 40, 80, 160, 320, 640, 1_200];
+const REWRITE_ROUNDS = [3, 5];
+const MAX_LINEAGE = 64;
 
 const pointerKey = (name: string) => `pointer:${name}`;
 const chunkKey = (name: string, version: string, index: number) => `chunk:${name}:${version}:${index}`;
@@ -57,48 +89,93 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** ข้อความสั้นของข้อผิดพลาดสำหรับบันทึกวินิจฉัย (ข้อผิดพลาดของไคลเอนต์ cache ไม่มีข้อมูลของผู้ใช้) */
+function describeError(error: unknown): string {
+  const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return text.slice(0, 160);
+}
+
+function isBlobRef(value: Partial<BlobRef>): value is BlobRef {
+  return (
+    typeof value.version === 'string' &&
+    value.version.length > 0 &&
+    typeof value.sha256 === 'string' &&
+    Number.isInteger(value.chunks) &&
+    (value.chunks as number) > 0 &&
+    Number.isInteger(value.bytes) &&
+    (value.bytes as number) >= 0
+  );
+}
+
 function parsePointer(raw: string | null): BlobPointer | null {
   if (!raw) return null;
   try {
-    const value = JSON.parse(raw) as Partial<BlobPointer>;
-    if (
-      typeof value.version === 'string' &&
-      typeof value.sha256 === 'string' &&
-      Number.isInteger(value.chunks) &&
-      (value.chunks as number) > 0 &&
-      Number.isInteger(value.bytes)
-    ) {
-      return {
-        version: value.version,
-        chunks: value.chunks as number,
-        bytes: value.bytes as number,
-        sha256: value.sha256,
-      };
-    }
+    const value = JSON.parse(raw) as Partial<BlobRef> & { stamp?: unknown; lineage?: unknown };
+    const { stamp, lineage } = value;
+    if (!isBlobRef(value) || typeof stamp !== 'number' || !Number.isSafeInteger(stamp) || stamp <= 0) return null;
+    return {
+      version: value.version,
+      chunks: value.chunks,
+      bytes: value.bytes,
+      sha256: value.sha256,
+      stamp,
+      lineage: Array.isArray(lineage)
+        ? lineage.filter((entry): entry is string => typeof entry === 'string').slice(0, MAX_LINEAGE)
+        : [],
+    };
   } catch {
     // ค่าที่อ่านไม่ออกถือว่าไม่มี
+    return null;
   }
-  return null;
+}
+
+/** true เมื่อ a เป็นรุ่นที่ใหม่กว่า b (stamp เท่ากันตัดสินด้วยรหัสรุ่น เพื่อให้ทุก instance เลือกตรงกัน) */
+export function isNewerPointer(a: BlobPointer, b: BlobPointer | null): boolean {
+  if (b === null) return true;
+  return a.stamp > b.stamp || (a.stamp === b.stamp && a.version > b.version);
+}
+
+export interface BlobStoreStats {
+  /** จำนวนการเขียนที่ยืนยันได้ */
+  confirmed: number;
+  /** จำนวนการเขียนที่อ่านกลับครั้งแรกยังไม่เห็น (ต้องรอ) */
+  delayed: number;
+  /** เวลารอนานที่สุดกว่าจะอ่านเห็นค่าที่เขียน (ms) */
+  slowestConfirmMs: number;
+  /** จำนวนการเขียนที่ยืนยันไม่ได้ */
+  failed: number;
 }
 
 export class SharedBlobStore {
-  constructor(readonly channel: SharedStateChannel) {}
+  readonly stats: BlobStoreStats = { confirmed: 0, delayed: 0, slowestConfirmMs: 0, failed: 0 };
+  private readonly confirmDelaysMs: readonly number[];
+  private readonly rewriteRounds: ReadonlySet<number>;
+  private readonly onEvent: SharedStateEventSink | undefined;
 
-  /** ตัวชี้รุ่นล่าสุดของ blob — null เมื่อยังไม่มี หมดอายุ หรืออ่านไม่สำเร็จ */
+  constructor(
+    readonly channel: SharedStateChannel,
+    options: BlobStoreOptions = {},
+  ) {
+    this.confirmDelaysMs = options.confirmDelaysMs ?? CONFIRM_DELAYS_MS;
+    this.rewriteRounds = new Set(options.rewriteRounds ?? REWRITE_ROUNDS);
+    this.onEvent = options.onEvent;
+  }
+
+  /** ตัวชี้ที่อ่านได้ของ blob — null เมื่อยังไม่มี หมดอายุ หรืออ่านไม่สำเร็จ (อาจเป็นค่าก่อนหน้าของตัวชี้ได้) */
   async head(name: string): Promise<BlobPointer | null> {
     return parsePointer(await this.channel.get(pointerKey(name)));
   }
 
-  /** เนื้อหาของรุ่นที่ตัวชี้ระบุ — null เมื่อชิ้นส่วนใดหายไปหรือเนื้อหาไม่ตรงกับ checksum */
-  async read(name: string, pointer: BlobPointer): Promise<Uint8Array | null> {
+  /** เนื้อหาของรุ่นที่ระบุ — null เมื่อชิ้นส่วนใดยังอ่านไม่เห็น/หายไป หรือเนื้อหาไม่ตรงกับ checksum */
+  async read(name: string, ref: BlobRef): Promise<Uint8Array | null> {
     const parts = await Promise.all(
-      Array.from({ length: pointer.chunks }, (_, index) => this.channel.get(chunkKey(name, pointer.version, index))),
+      Array.from({ length: ref.chunks }, (_, index) => this.channel.get(chunkKey(name, ref.version, index))),
     );
     if (parts.some((part) => part === null)) return null;
     try {
       const payload = gunzipSync(Buffer.from(parts.join(''), 'base64'));
-      if (payload.byteLength !== pointer.bytes) return null;
-      if (createHash('sha256').update(payload).digest('hex') !== pointer.sha256) return null;
+      if (payload.byteLength !== ref.bytes) return null;
+      if (createHash('sha256').update(payload).digest('hex') !== ref.sha256) return null;
       return new Uint8Array(payload);
     } catch {
       return null;
@@ -106,45 +183,90 @@ export class SharedBlobStore {
   }
 
   /**
-   * เขียน blob รุ่นใหม่: เขียนชิ้นส่วน → อ่านกลับยืนยัน → ย้ายตัวชี้ → อ่านตัวชี้กลับยืนยัน
+   * เก็บเนื้อหาเป็นรุ่นใหม่ (ยังไม่ย้ายตัวชี้) — ทุกชิ้นถูกอ่านกลับมายืนยัน
    * โยน SharedStateError เมื่อยืนยันไม่ได้ (ผู้เรียกต้องไม่รายงานว่าบันทึกสำเร็จ)
    */
-  async write(name: string, payload: Uint8Array): Promise<BlobPointer> {
+  async put(name: string, payload: Uint8Array): Promise<BlobRef> {
     const encoded = gzipSync(payload).toString('base64');
     const pieces: string[] = [];
     for (let offset = 0; offset < encoded.length; offset += CHUNK_CHARS) {
       pieces.push(encoded.slice(offset, offset + CHUNK_CHARS));
     }
-    const pointer: BlobPointer = {
+    const ref: BlobRef = {
       version: randomUUID(),
       chunks: pieces.length,
       bytes: payload.byteLength,
       sha256: createHash('sha256').update(payload).digest('hex'),
     };
     await Promise.all(
-      pieces.map((piece, index) => this.confirmedSet(chunkKey(name, pointer.version, index), piece)),
+      pieces.map((piece, index) =>
+        this.confirmedSet('chunk', chunkKey(name, ref.version, index), piece, (seen) => seen === piece),
+      ),
     );
-    await this.confirmedSet(pointerKey(name), JSON.stringify(pointer));
-    return pointer;
+    return ref;
   }
 
-  private async confirmedSet(key: string, value: string): Promise<void> {
-    for (let attempt = 1; attempt <= VERIFY_ATTEMPTS; attempt += 1) {
+  /**
+   * ย้ายตัวชี้ไปยังรุ่นที่ระบุ แล้วรอจนอ่านเห็นตัวชี้รุ่นนี้ หรือรุ่นที่ใหม่กว่าซึ่ง instance อื่นเพิ่งเผยแพร่
+   * คืนตัวชี้ที่อ่านเห็น (ผู้เรียกตรวจเองว่าเป็นของตนหรือของ instance อื่น)
+   * ระหว่างรอ การอ่านอาจได้ตัวชี้ก่อนหน้า ซึ่งไม่นับเป็นความล้มเหลว
+   */
+  async point(name: string, pointer: BlobPointer): Promise<BlobPointer> {
+    const seen = await this.confirmedSet('pointer', pointerKey(name), JSON.stringify(pointer), (raw) => {
+      const current = parsePointer(raw);
+      return current !== null && (current.version === pointer.version || isNewerPointer(current, pointer));
+    });
+    return parsePointer(seen) as BlobPointer;
+  }
+
+  /** เขียนค่า แล้วอ่านกลับจนกว่าจะเห็นค่าที่ยอมรับได้ — คืนค่าที่อ่านเห็น */
+  private async confirmedSet(
+    kind: 'chunk' | 'pointer',
+    key: string,
+    value: string,
+    accepted: (seen: string | null) => boolean,
+  ): Promise<string> {
+    const startedAt = Date.now();
+    let failure: unknown;
+    for (let round = 0; round < this.confirmDelaysMs.length; round += 1) {
+      const wait = this.confirmDelaysMs[round] as number;
+      if (wait > 0) await delay(wait);
       try {
-        await this.channel.set(key, value);
-        if ((await this.channel.get(key)) === value) return;
-      } catch (error) {
-        if (attempt === VERIFY_ATTEMPTS) {
-          throw new SharedStateError(`shared state write failed (${this.channel.label})`, { cause: error });
+        if (round === 0) await this.channel.set(key, value);
+        let seen = await this.channel.get(key);
+        // เขียนซ้ำเฉพาะเมื่อยังอ่านไม่เห็น: การเขียนครั้งก่อนอาจถูกทิ้ง หรือถูกค่าที่เก่ากว่าเขียนทับ
+        if (!accepted(seen) && this.rewriteRounds.has(round)) {
+          await this.channel.set(key, value);
+          seen = await this.channel.get(key);
         }
+        if (seen !== null && accepted(seen)) {
+          this.stats.confirmed += 1;
+          if (round > 0) {
+            const waitedMs = Date.now() - startedAt;
+            this.stats.delayed += 1;
+            this.stats.slowestConfirmMs = Math.max(this.stats.slowestConfirmMs, waitedMs);
+            this.onEvent?.('confirm-delayed', { kind, rounds: round + 1, waitedMs, chars: value.length });
+          }
+          return seen;
+        }
+      } catch (error) {
+        failure = error;
       }
-      if (attempt < VERIFY_ATTEMPTS) await delay(VERIFY_DELAY_MS * attempt);
     }
-    throw new SharedStateError(`shared state write could not be confirmed (${this.channel.label})`);
+    this.stats.failed += 1;
+    this.onEvent?.('confirm-failed', {
+      kind,
+      waitedMs: Date.now() - startedAt,
+      chars: value.length,
+      error: failure === undefined ? null : describeError(failure),
+    });
+    throw new SharedStateError(`shared state write could not be confirmed (${this.channel.label})`, {
+      cause: failure,
+    });
   }
 }
 
-/** อายุของข้อมูลสาธิตในที่เก็บร่วม นับจากการเขียนครั้งล่าสุดของแต่ละรายการ */
+/** อายุของข้อมูลสาธิตในที่เก็บร่วม นับจากการเขียนของแต่ละรายการ */
 export const SHARED_STATE_TTL_SECONDS = 24 * 60 * 60;
 
 const REQUEST_CONTEXT = Symbol.for('@vercel/request-context');
@@ -161,25 +283,90 @@ export function isVercelRuntimeCacheAvailable(): boolean {
   return Boolean(process.env.RUNTIME_CACHE_ENDPOINT && process.env.RUNTIME_CACHE_HEADERS);
 }
 
+/** การเรียก cache ที่นานกว่านี้ถูกบันทึกเป็นเหตุการณ์ `channel-slow` */
+const SLOW_CALL_MS = 250;
+/** สรุปเวลาของการเรียก cache ทุกกี่ครั้ง (เหตุการณ์ `channel-stats`) */
+const STATS_EVERY_CALLS = 200;
+/** หลังจำนวนนี้ ข้อผิดพลาดของ cache ถูกบันทึกเพียงบางครั้ง เพื่อไม่ให้ log ท่วมเมื่อ cache ใช้ไม่ได้ */
+const ERRORS_LOGGED_IN_FULL = 20;
+
 /**
  * ช่องทางบน Vercel Runtime Cache — แยกพื้นที่ตาม deployment เพื่อให้ทุก deployment เริ่มจากข้อมูลสาธิตชุดใหม่
  * และไม่อ่านข้อมูลที่เขียนด้วยโครงสร้างของรุ่นก่อนหน้า
+ *
+ * ข้อผิดพลาดของ cache ไม่ถูกโยนต่อ (อ่านไม่สำเร็จ = null, เขียนไม่สำเร็จ = ไม่มีผล) เหมือนพฤติกรรมของไคลเอนต์เอง
+ * ผู้เรียกจึงต้องอ่านกลับมายืนยันทุกครั้งที่เขียน — `onEvent` รับตัวเลขเวลาและข้อผิดพลาดไว้วินิจฉัย
  */
-export function createVercelRuntimeCacheChannel(scope: string): SharedStateChannel {
+export function createVercelRuntimeCacheChannel(
+  scope: string,
+  onEvent?: SharedStateEventSink,
+): SharedStateChannel {
   const cache = getCache({
     namespace: `tuns-demo-${createHash('sha256').update(scope).digest('hex').slice(0, 16)}`,
     // ค่าเริ่มต้นของไลบรารีเป็น hash 32 บิต ซึ่งคีย์ต่างกันชนกันได้ — ใช้ sha256 แทน
     keyHashFunction: (key) => createHash('sha256').update(key).digest('hex'),
   });
+  const totals = {
+    calls: 0,
+    gets: 0,
+    sets: 0,
+    misses: 0,
+    errors: 0,
+    getMs: 0,
+    setMs: 0,
+    slowestGetMs: 0,
+    slowestSetMs: 0,
+  };
+
+  function record(op: 'get' | 'set', key: string, startedAt: number, error: unknown): void {
+    const ms = Date.now() - startedAt;
+    // ส่วนแรกของคีย์บอกชนิด (pointer หรือ chunk) — ไม่บันทึกคีย์เต็ม
+    const kind = key.split(':', 1)[0] ?? '';
+    totals.calls += 1;
+    if (op === 'get') {
+      totals.gets += 1;
+      totals.getMs += ms;
+      totals.slowestGetMs = Math.max(totals.slowestGetMs, ms);
+    } else {
+      totals.sets += 1;
+      totals.setMs += ms;
+      totals.slowestSetMs = Math.max(totals.slowestSetMs, ms);
+    }
+    if (error !== undefined) {
+      totals.errors += 1;
+      if (totals.errors <= ERRORS_LOGGED_IN_FULL || totals.errors % 50 === 0) {
+        onEvent?.('channel-error', { op, kind, ms, errors: totals.errors, error: describeError(error) });
+      }
+    } else if (ms >= SLOW_CALL_MS) {
+      onEvent?.('channel-slow', { op, kind, ms });
+    }
+    if (totals.calls % STATS_EVERY_CALLS === 0) onEvent?.('channel-stats', { ...totals });
+  }
+
   return {
     label: 'Vercel Runtime Cache',
     isShared: isVercelRuntimeCacheAvailable,
     async get(key) {
-      const value = await cache.get(key);
-      return typeof value === 'string' ? value : null;
+      const startedAt = Date.now();
+      try {
+        const value = await cache.get(key);
+        record('get', key, startedAt, undefined);
+        if (typeof value === 'string') return value;
+        totals.misses += 1;
+        return null;
+      } catch (error) {
+        record('get', key, startedAt, error);
+        return null;
+      }
     },
     async set(key, value) {
-      await cache.set(key, value, { ttl: SHARED_STATE_TTL_SECONDS, name: 'tuns-demo-state' });
+      const startedAt = Date.now();
+      try {
+        await cache.set(key, value, { ttl: SHARED_STATE_TTL_SECONDS, name: 'tuns-demo-state' });
+        record('set', key, startedAt, undefined);
+      } catch (error) {
+        record('set', key, startedAt, error);
+      }
     },
   };
 }

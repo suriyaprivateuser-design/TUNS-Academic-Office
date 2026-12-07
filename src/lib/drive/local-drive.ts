@@ -7,8 +7,9 @@
  * ที่เก็บมี 3 แบบ (คู่กับ LocalStorageAdapter):
  *   1. หน่วยความจำอย่างเดียว — การทดสอบอัตโนมัติ
  *   2. โฟลเดอร์ LOCAL_DATA_DIR/drive — Development บนเครื่องเดียว
- *   3. สถานะร่วม (SharedBlobStore) — เว็บสาธิตบนโฮสต์ serverless: สารบัญไฟล์ upload session และเนื้อไฟล์
- *      อยู่ในที่เก็บร่วม เพราะ instance ที่เปิด session (หน้าเว็บ) กับ instance ที่รับเนื้อไฟล์ (route) เป็นคนละตัว
+ *   3. สถานะร่วม (SharedSnapshot) — เว็บสาธิตบนโฮสต์ serverless: สารบัญไฟล์และ upload session อยู่ใน snapshot
+ *      เดียวกับฐานข้อมูล ส่วนเนื้อไฟล์อยู่ในที่เก็บร่วมแยกเป็นไฟล์ละชุด เพราะ instance ที่เปิด session (หน้าเว็บ)
+ *      กับ instance ที่รับเนื้อไฟล์ (route) เป็นคนละตัว
  */
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
@@ -21,7 +22,8 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { AppError } from '@/lib/errors';
-import type { BlobPointer, SharedBlobStore } from '@/lib/storage/shared-state';
+import type { SharedSnapshot, SnapshotMessages } from '@/lib/storage/shared-snapshot';
+import type { BlobRef } from '@/lib/storage/shared-state';
 import {
   APP_PROPERTY,
   FOLDER_MIME_TYPE,
@@ -34,7 +36,8 @@ import {
 } from './types';
 
 const INDEX_FILE = 'index.json';
-const INDEX_BLOB = 'drive-index';
+/** ชื่อส่วนของสารบัญไฟล์ใน snapshot ร่วม */
+const SNAPSHOT_PART = 'drive';
 export const LOCAL_ROOT_ID = 'local-root';
 
 /**
@@ -43,13 +46,22 @@ export const LOCAL_ROOT_ID = 'local-root';
  */
 export const SHARED_DEMO_MAX_FILE_BYTES = 4 * 1024 * 1024;
 
-const MAX_MUTATE_ATTEMPTS = 3;
-/** instance ใหม่ตรวจซ้ำก่อนสรุปว่ายังไม่มีสารบัญ (ที่เก็บร่วมคืน null เมื่ออ่านไม่สำเร็จด้วย) */
-const COLD_START_ATTEMPTS = 3;
-const COLD_START_DELAY_MS = 120;
+const SHARED_MESSAGES: SnapshotMessages = {
+  busy: 'ระบบกำลังจัดเก็บไฟล์อื่นอยู่ กรุณาลองใหม่อีกครั้งในอีกสักครู่',
+  failed: 'จัดเก็บไฟล์สาธิตลงที่เก็บร่วมไม่สำเร็จ กรุณาลองใหม่อีกครั้ง',
+};
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * เครื่องหมายการเขียนล่าสุดของผู้ใช้ (ดู src/lib/storage/freshness.ts) — ใช้ในโหมดสถานะร่วม
+ * เพื่อให้คำขอถัดไปของผู้ใช้เห็นไฟล์ที่เพิ่งจัดเก็บ ไม่ว่าคำขอนั้นจะไปถึง instance ใด
+ */
+export interface DriveFreshnessHooks {
+  minFreshAt(): Promise<number | undefined>;
+  markWrite(mark: number): Promise<void>;
 }
 
 interface PendingUpload {
@@ -60,9 +72,12 @@ interface PendingUpload {
   appProperties: Record<string, string>;
 }
 
+/** ส่วนของสารบัญไฟล์ใน snapshot ร่วม */
 interface SharedIndex {
   items: DriveItem[];
   pending: Record<string, PendingUpload>;
+  /** ตำแหน่งเนื้อไฟล์ในที่เก็บร่วม (id ของไฟล์ → รุ่นของเนื้อไฟล์) */
+  files: Record<string, BlobRef>;
 }
 
 const fileBlob = (id: string) => `drive-file:${id}`;
@@ -73,16 +88,20 @@ export class LocalDriveAdapter implements DriveAdapter, LocalUploadReceiver {
   private readonly items = new Map<string, DriveItem>();
   private readonly memoryFiles = new Map<string, Uint8Array>();
   private readonly pending = new Map<string, PendingUpload>();
+  /** ตำแหน่งเนื้อไฟล์ในที่เก็บร่วม — ใช้เฉพาะโหมดสถานะร่วม */
+  private readonly fileRefs = new Map<string, BlobRef>();
   private readonly directory: string | null;
-  private readonly shared: SharedBlobStore | null;
-  /** รุ่นของสารบัญร่วมที่สารบัญในหน่วยความจำตรงกันอยู่ (null = ยังไม่เคยโหลดหรือเผยแพร่) */
-  private sharedVersion: string | null = null;
-  /** instance ใหม่ตรวจที่เก็บร่วมซ้ำหลายครั้งเพียงรอบแรกรอบเดียว */
-  private coldStartChecked = false;
+  private readonly shared: SharedSnapshot | null;
+  private readonly hooks: DriveFreshnessHooks | null;
   private queue: Promise<unknown> = Promise.resolve();
 
-  constructor(dataDir: string | null, shared: SharedBlobStore | null = null) {
+  constructor(
+    dataDir: string | null,
+    shared: SharedSnapshot | null = null,
+    hooks: DriveFreshnessHooks | null = null,
+  ) {
     this.shared = shared;
+    this.hooks = hooks;
     // สถานะร่วมไม่ใช้โฟลเดอร์ในเครื่อง: ดิสก์ของแต่ละ instance ไม่ได้ใช้ร่วมกัน
     this.directory = dataDir && !shared ? path.resolve(dataDir, 'drive') : null;
     if (this.directory && existsSync(path.join(this.directory, INDEX_FILE))) {
@@ -92,6 +111,10 @@ export class LocalDriveAdapter implements DriveAdapter, LocalUploadReceiver {
       for (const item of saved) this.items.set(item.id, item);
     }
     if (this.ensureRoot()) this.persist();
+    shared?.attach(SNAPSHOT_PART, {
+      export: () => this.exportIndex(),
+      import: (data) => this.importIndex(data as SharedIndex | undefined),
+    });
   }
 
   private ensureRoot(): boolean {
@@ -121,102 +144,57 @@ export class LocalDriveAdapter implements DriveAdapter, LocalUploadReceiver {
   // สถานะร่วม
   // ---------------------------------------------------------------------------------------------
 
-  private exportIndex(): string {
-    const index: SharedIndex = {
+  private exportIndex(): SharedIndex {
+    return {
       items: Array.from(this.items.values()),
       pending: Object.fromEntries(this.pending),
+      files: Object.fromEntries(this.fileRefs),
     };
-    return JSON.stringify(index);
   }
 
-  private importIndex(serialized: string): void {
-    const index = JSON.parse(serialized) as SharedIndex;
+  /** แทนที่สารบัญในหน่วยความจำ — undefined = snapshot ยังไม่มีสารบัญ ให้เริ่มจากว่าง */
+  private importIndex(index: SharedIndex | undefined): void {
     this.items.clear();
-    for (const item of index.items) this.items.set(item.id, item);
+    // สำเนาแต่ละรายการ: รายการในหน่วยความจำถูกแก้ในที่ (เช่น ย้ายไปถังขยะ)
+    for (const item of index?.items ?? []) {
+      this.items.set(item.id, { ...item, appProperties: { ...item.appProperties } });
+    }
     this.pending.clear();
-    for (const [sessionId, meta] of Object.entries(index.pending)) this.pending.set(sessionId, meta);
+    for (const [sessionId, meta] of Object.entries(index?.pending ?? {})) this.pending.set(sessionId, meta);
+    this.fileRefs.clear();
+    for (const [id, ref] of Object.entries(index?.files ?? {})) this.fileRefs.set(id, ref);
     this.ensureRoot();
   }
 
-  /** โหลดสารบัญรุ่นล่าสุดจากที่เก็บร่วม — เรียกภายใน exclusive เท่านั้น */
-  private async sync(): Promise<void> {
-    const shared = this.shared;
-    if (!shared) return;
-    // ที่เก็บร่วมคืน null เมื่ออ่านไม่สำเร็จด้วย: instance ใหม่จึงลองซ้ำก่อนสรุปว่ายังไม่มีสารบัญ
-    const attempts = this.sharedVersion === null && !this.coldStartChecked ? COLD_START_ATTEMPTS : 1;
-    for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      if (attempt > 1) await delay(COLD_START_DELAY_MS);
-      const pointer = await shared.head(INDEX_BLOB);
-      if (pointer === null) continue;
-      if (pointer.version === this.sharedVersion) break;
-      const payload = await shared.read(INDEX_BLOB, pointer);
-      // ชิ้นส่วนหายจากที่เก็บร่วม: ใช้สารบัญในหน่วยความจำต่อ
-      if (payload === null) continue;
-      this.importIndex(Buffer.from(payload).toString('utf8'));
-      this.sharedVersion = pointer.version;
-      break;
-    }
-    this.coldStartChecked = true;
-  }
-
-  /**
-   * งานที่แตะสารบัญทำทีละงาน — การอ่านเข้าคิวเดียวกัน ผู้อ่านจึงไม่เห็นสารบัญที่ยังเผยแพร่ไม่เสร็จ
-   * และการโหลดรุ่นใหม่ไม่แทรกกลางงานแก้
-   */
+  /** งานที่แก้สารบัญของที่เก็บในเครื่องทำทีละงาน (โหมดสถานะร่วมใช้คิวของ SharedSnapshot) */
   private exclusive<T>(task: () => Promise<T>): Promise<T> {
     const run = this.queue.then(task, task);
     this.queue = run.catch(() => undefined);
     return run;
   }
 
-  /** ก่อนอ่านสารบัญ: รองานแก้ที่ค้างอยู่ แล้วโหลดรุ่นล่าสุด */
-  private refresh(): Promise<void> {
-    return this.shared ? this.exclusive(() => this.sync()) : Promise.resolve();
+  /** ก่อนอ่านสารบัญ: รองานแก้ที่ค้างอยู่ แล้วรับรุ่นล่าสุด (รวมการเขียนล่าสุดของผู้ใช้จาก instance อื่น) */
+  private async refresh(): Promise<void> {
+    if (this.shared) await this.shared.refresh(await this.hooks?.minFreshAt());
   }
 
-  /** งานที่แก้สารบัญ: ดึงรุ่นล่าสุดก่อน แล้วบันทึก/เผยแพร่หลังแก้ */
-  private mutate<T>(change: () => T | Promise<T>): Promise<T> {
-    return this.exclusive(async () => {
-      const shared = this.shared;
-      if (!shared) {
+  /** งานที่แก้สารบัญ: รับรุ่นล่าสุดก่อน แล้วบันทึก/เผยแพร่หลังแก้ (เผยแพร่ไม่สำเร็จ = ย้อนกลับทั้งหมด) */
+  private async mutate<T>(change: () => T | Promise<T>): Promise<T> {
+    const shared = this.shared;
+    if (!shared) {
+      return this.exclusive(async () => {
         const value = await change();
         this.persist();
         return value;
-      }
-      for (let attempt = 1; ; attempt += 1) {
-        await this.sync();
-        const base = this.sharedVersion;
-        // สำเนาก่อนแก้: ถ้าเผยแพร่ไม่สำเร็จต้องย้อนกลับ เพื่อไม่ให้ instance นี้ถือสารบัญที่ที่อื่นไม่เห็น
-        const before = this.exportIndex();
-        try {
-          const value = await change();
-          const current = await shared.head(INDEX_BLOB);
-          if (current !== null && current.version !== base) {
-            // instance อื่นเผยแพร่สารบัญรุ่นใหม่ระหว่างนี้: ย้อนกลับ แล้วทำซ้ำบนสารบัญล่าสุด
-            this.importIndex(before);
-            if (attempt < MAX_MUTATE_ATTEMPTS) continue;
-            throw new AppError('INTEGRATION', 'ระบบกำลังจัดเก็บไฟล์อื่นอยู่ กรุณาลองใหม่อีกครั้งในอีกสักครู่');
-          }
-          const pointer = await this.publishShared(shared, INDEX_BLOB, new TextEncoder().encode(this.exportIndex()));
-          this.sharedVersion = pointer.version;
-          return value;
-        } catch (error) {
-          this.importIndex(before);
-          throw error;
-        }
-      }
-    });
-  }
-
-  /** เขียนลงที่เก็บร่วม — ข้อผิดพลาดของที่เก็บร่วมแปลงเป็นข้อความที่แสดงต่อผู้ใช้ได้ */
-  private async publishShared(shared: SharedBlobStore, name: string, data: Uint8Array): Promise<BlobPointer> {
-    try {
-      return await shared.write(name, data);
-    } catch (error) {
-      throw new AppError('INTEGRATION', 'จัดเก็บไฟล์สาธิตลงที่เก็บร่วมไม่สำเร็จ กรุณาลองใหม่อีกครั้ง', {
-        cause: error,
       });
     }
+    const value = await shared.write(change, {
+      minStamp: await this.hooks?.minFreshAt(),
+      messages: SHARED_MESSAGES,
+    });
+    const mark = shared.stamp;
+    if (mark !== undefined) await this.hooks?.markWrite(mark);
+    return value;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -231,7 +209,12 @@ export class LocalDriveAdapter implements DriveAdapter, LocalUploadReceiver {
 
   private async writeBytes(id: string, data: Uint8Array): Promise<void> {
     if (this.shared) {
-      await this.publishShared(this.shared, fileBlob(id), data);
+      try {
+        // เนื้อไฟล์เขียนครั้งเดียวและอ่านกลับมายืนยันก่อนลงสารบัญ
+        this.fileRefs.set(id, await this.shared.blobs.put(fileBlob(id), data));
+      } catch (error) {
+        throw new AppError('INTEGRATION', SHARED_MESSAGES.failed, { cause: error });
+      }
       return;
     }
     if (!this.directory) {
@@ -244,11 +227,17 @@ export class LocalDriveAdapter implements DriveAdapter, LocalUploadReceiver {
 
   private async readBytes(id: string): Promise<Uint8Array> {
     if (this.shared) {
-      const pointer = await this.shared.head(fileBlob(id));
-      const data = pointer ? await this.shared.read(fileBlob(id), pointer) : null;
+      const ref = this.fileRefs.get(id);
+      if (ref) {
+        // ชิ้นส่วนที่เพิ่งเขียนจาก instance อื่นอาจยังอ่านไม่ครบ: ลองซ้ำชั่วครู่ก่อนสรุปว่าไม่มี
+        for (const wait of [0, ...this.shared.timings.payloadRetryDelaysMs]) {
+          if (wait > 0) await delay(wait);
+          const data = await this.shared.blobs.read(fileBlob(id), ref);
+          if (data) return data;
+        }
+      }
       // เนื้อไฟล์สาธิตในที่เก็บร่วมหมดอายุได้ แม้สารบัญยังอยู่
-      if (!data) throw new AppError('NOT_FOUND', 'ไม่พบเนื้อไฟล์สาธิตนี้แล้ว (ข้อมูลสาธิตหมดอายุได้) กรุณาอัปโหลดใหม่');
-      return data;
+      throw new AppError('NOT_FOUND', 'ไม่พบเนื้อไฟล์สาธิตนี้แล้ว (ข้อมูลสาธิตหมดอายุได้) กรุณาอัปโหลดใหม่');
     }
     if (!this.directory) {
       const data = this.memoryFiles.get(id);
@@ -396,6 +385,7 @@ export class LocalDriveAdapter implements DriveAdapter, LocalUploadReceiver {
   }
 
   async readHead(id: string, bytes: number): Promise<Uint8Array> {
+    await this.refresh();
     return (await this.readBytes(id)).subarray(0, bytes);
   }
 
@@ -424,30 +414,16 @@ export class LocalDriveAdapter implements DriveAdapter, LocalUploadReceiver {
 
   async health(): Promise<DriveHealth> {
     if (this.shared) {
-      const label = this.shared.channel.label;
-      if (!this.shared.channel.isShared()) {
-        return {
-          ok: false,
-          message: `ใช้ ${label} ในสภาพแวดล้อมนี้ไม่ได้ ไฟล์สาธิตจึงอยู่ในหน่วยความจำของแต่ละ instance และอาจไม่ตรงกัน`,
-          details: { items: this.items.size, shared: label },
-        };
+      // ตรวจการเขียน–อ่านจริงกับที่เก็บร่วม
+      const shared = await this.shared.health();
+      const label = String(shared.details.shared);
+      let message = `พื้นที่จัดเก็บไฟล์สาธิตที่ทุก instance ใช้ร่วมกัน (${label}) — ไม่ใช่ Google Drive และไฟล์หมดอายุได้`;
+      if (shared.reason === 'not-shared') {
+        message = `ใช้ ${label} ในสภาพแวดล้อมนี้ไม่ได้ ไฟล์สาธิตจึงอยู่ในหน่วยความจำของแต่ละ instance และอาจไม่ตรงกัน`;
+      } else if (shared.reason === 'write-failed') {
+        message = `เขียน–อ่านพื้นที่จัดเก็บไฟล์สาธิตร่วม (${label}) ไม่สำเร็จ`;
       }
-      try {
-        await this.refresh();
-        // ตรวจการเขียน–อ่านจริง (การเขียนของ SharedBlobStore อ่านกลับมายืนยันเสมอ)
-        await this.shared.write('drive-health-check', new TextEncoder().encode(String(Date.now())));
-        return {
-          ok: true,
-          message: `พื้นที่จัดเก็บไฟล์สาธิตที่ทุก instance ใช้ร่วมกัน (${label}) — ไม่ใช่ Google Drive และไฟล์หมดอายุได้`,
-          details: { items: this.items.size, shared: label },
-        };
-      } catch {
-        return {
-          ok: false,
-          message: `เขียน–อ่านพื้นที่จัดเก็บไฟล์สาธิตร่วม (${label}) ไม่สำเร็จ`,
-          details: { items: this.items.size, shared: label },
-        };
-      }
+      return { ok: shared.ok, message, details: { items: this.items.size, shared: label } };
     }
     return {
       ok: true,

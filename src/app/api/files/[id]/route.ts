@@ -1,10 +1,10 @@
-import { after, type NextRequest } from 'next/server';
+import type { NextRequest } from 'next/server';
 import { isModuleCode } from '@/config/reference';
+import { runAfterResponse } from '@/lib/after-response';
 import { getCurrentUser } from '@/lib/auth/session';
 import { getDrive } from '@/lib/drive';
 import { contentDisposition, errorCodeResponse, errorResponse } from '@/lib/http';
-import { getStorage } from '@/lib/storage';
-import { Db, getDb } from '@/repositories/db';
+import { getDb } from '@/repositories/db';
 import { FileRegistry } from '@/schemas/database/system';
 import { canReadFile, isInlinePreviewable } from '@/services/files/access';
 import { MODULE_RESOURCE } from '@/services/files/routing';
@@ -34,10 +34,9 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
     if (!inline) {
       // บันทึกการดาวน์โหลดหลังส่งคำตอบ เพื่อไม่หน่วงการเริ่มดาวน์โหลด
       const actorId = user.id;
-      after(async () => {
+      await runAfterResponse(async () => {
         try {
-          const auditDb = new Db(getStorage());
-          const uow = auditDb.unitOfWork({ action: 'files.download', actorId });
+          const uow = getDb().unitOfWork({ action: 'files.download', actorId });
           uow.audit({
             action: 'files.download',
             category: 'file',
