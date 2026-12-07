@@ -188,9 +188,9 @@ export const SUBSYSTEMS = [
     path: '/notifications',
     icon: 'notification',
     phase: 1,
-    status: 'not_started',
-    released: false,
-    note: '',
+    status: 'implemented',
+    released: true,
+    note: 'อ่าน/ยังไม่อ่าน อ่านแล้วทั้งหมด กรองตามประเภท ประวัติ Deep Link กันแจ้งซ้ำ — ยังไม่มีการตั้งค่าการรับแจ้งเตือนและอีเมล',
   },
   // ── Module 09 — ศูนย์รวมระบบและบริการวิชาการ ───────────────────────────────
   {
