@@ -1,9 +1,37 @@
 'use client';
 
-import { Tooltip as TooltipPrimitive } from 'radix-ui';
-import type { ReactNode } from 'react';
+import { Slot, Tooltip as TooltipPrimitive } from 'radix-ui';
+import type { ComponentProps, ReactNode } from 'react';
 
 export const TooltipProvider = TooltipPrimitive.Provider;
+
+/** โฟกัสมาจากแป้นพิมพ์หรือไม่ ตามที่เบราว์เซอร์ตัดสิน (:focus-visible) */
+function isKeyboardFocus(element: Element): boolean {
+  try {
+    return element.matches(':focus-visible');
+  } catch {
+    // เบราว์เซอร์ที่ไม่รู้จัก :focus-visible — ทำงานแบบเดิม
+    return true;
+  }
+}
+
+/**
+ * ส่งเหตุการณ์โฟกัสต่อให้ Tooltip เฉพาะโฟกัสที่มาจากแป้นพิมพ์
+ *
+ * Radix เปิดคำอธิบายทุกครั้งที่ตัวควบคุมได้รับโฟกัส รวมถึงตอนที่หน้าต่างหรือเมนูปิดแล้วคืนโฟกัสให้ปุ่มเดิม
+ * หลังผู้ใช้กดด้วยเมาส์ คำอธิบายจึงค้างอยู่บนหน้าจอทั้งที่ไม่มีใครชี้ ผู้ใช้แป้นพิมพ์ยังเห็นคำอธิบายตามเดิม
+ * ตัวจัดการโฟกัสของตัวควบคุมเอง (เช่น ของเมนูหรือ Popover) ทำงานตามปกติ — ที่กรองคือส่วนของ Tooltip เท่านั้น
+ */
+function KeyboardFocusOnly({ onFocus, ...props }: ComponentProps<typeof Slot.Root>) {
+  return (
+    <Slot.Root
+      {...props}
+      onFocus={(event) => {
+        if (isKeyboardFocus(event.currentTarget)) onFocus?.(event);
+      }}
+    />
+  );
+}
 
 export function Tooltip({
   label,
@@ -19,7 +47,9 @@ export function Tooltip({
   if (disabled) return <>{children}</>;
   return (
     <TooltipPrimitive.Root>
-      <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
+      <TooltipPrimitive.Trigger asChild>
+        <KeyboardFocusOnly>{children}</KeyboardFocusOnly>
+      </TooltipPrimitive.Trigger>
       <TooltipPrimitive.Portal>
         <TooltipPrimitive.Content
           side={side}
