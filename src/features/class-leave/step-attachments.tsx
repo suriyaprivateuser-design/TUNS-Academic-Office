@@ -1,15 +1,15 @@
 'use client';
 
-import { CloudUpload, Download, Eye, FileText, ImageIcon, Paperclip, Trash2, X } from 'lucide-react';
+import { Download, Eye, FileText, ImageIcon, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { FileDropZone } from '@/components/documents/file-drop-zone';
+import { UploadProgress, UploadProgressList, type UploadProgressItem } from '@/components/documents/upload-progress';
 import { ConfirmationDialog } from '@/components/shared/confirmation-dialog';
 import { Notice } from '@/components/shared/notice';
 import { Button } from '@/components/ui/button';
-import { Progress } from '@/components/ui/progress';
 import { DEFAULT_MAX_FILE_SIZE_BYTES } from '@/config/reference';
 import { UploadError, formatFileSize, sendFile } from '@/features/files/upload';
-import { cn } from '@/lib/utils/cn';
 import { formatThaiDateTime } from '@/lib/utils/thai-date';
 import { ATTACHMENT_EXTENSIONS, MAX_ATTACHMENTS_PER_REQUEST } from '@/schemas/forms/class-leave';
 import type { AttachmentView } from '@/services/class-leave-files';
@@ -20,17 +20,9 @@ import {
   removeAttachmentAction,
 } from './actions';
 
-interface UploadItem {
+interface UploadItem extends UploadProgressItem {
   key: string;
-  name: string;
-  size: number;
-  progress: number;
-  /** sending = กำลังส่งไฟล์, verifying = ส่งครบแล้ว รอระบบตรวจว่าจัดเก็บถูกต้อง */
-  status: 'sending' | 'verifying' | 'error';
-  message?: string;
 }
-
-const ACCEPT = ATTACHMENT_EXTENSIONS.map((extension) => `.${extension}`).join(',');
 
 function extensionOf(name: string): string {
   return name.includes('.') ? (name.split('.').pop() ?? '').toLowerCase() : '';
@@ -104,10 +96,8 @@ export function StepAttachments({
   attachments: readonly AttachmentView[];
   onChange: (next: AttachmentView[]) => void;
 }) {
-  const input = useRef<HTMLInputElement>(null);
   const controllers = useRef(new Map<string, AbortController>());
   const [uploads, setUploads] = useState<UploadItem[]>([]);
-  const [dragging, setDragging] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<AttachmentView | null>(null);
   const [removing, setRemoving] = useState(false);
 
@@ -182,7 +172,6 @@ export function StepAttachments({
     }
     // แจ้ง “สำเร็จ” เฉพาะไฟล์ที่ระบบยืนยันแล้วว่าจัดเก็บและบันทึก metadata ครบ
     if (stored > 0) toast.success(stored === 1 ? 'จัดเก็บไฟล์แล้ว' : `จัดเก็บไฟล์แล้ว ${stored} ไฟล์`);
-    if (input.current) input.current.value = '';
   };
 
   const confirmRemove = async () => {
@@ -210,91 +199,33 @@ export function StepAttachments({
           แนบไฟล์ได้เมื่อระบบบันทึกฉบับร่างและออกเลขอ้างอิงแล้ว
         </Notice>
       ) : (
-        <div
-          onDragOver={(event) => {
-            event.preventDefault();
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(event) => {
-            event.preventDefault();
-            setDragging(false);
-            void handleFiles(Array.from(event.dataTransfer.files));
-          }}
-          className={cn(
-            'flex flex-col items-center gap-3 rounded-card border-2 border-dashed px-6 py-8 text-center transition-colors duration-150',
-            dragging ? 'border-accent bg-accent-soft/60' : 'border-border-strong bg-surface-subtle/50',
-          )}
-        >
-          <CloudUpload className="size-10 text-secondary" strokeWidth={1.5} aria-hidden />
-          <div>
-            <p className="text-body font-medium">ลากไฟล์มาวางที่นี่ หรือ</p>
-            <p className="text-caption text-muted-foreground">
+        <FileDropZone
+          inputId="cl-attachments"
+          accept={ATTACHMENT_EXTENSIONS}
+          disabled={busy || remaining <= 0}
+          onFiles={(files) => void handleFiles(files)}
+          hint={
+            <>
               {ATTACHMENT_EXTENSIONS.filter((extension) => extension !== 'jpeg')
                 .map((extension) => extension.toUpperCase())
                 .join(' · ')}{' '}
               · ไม่เกิน {formatFileSize(DEFAULT_MAX_FILE_SIZE_BYTES)} ต่อไฟล์ · เหลืออีก {Math.max(0, remaining)} ไฟล์
-            </p>
-          </div>
-          <input
-            ref={input}
-            id="cl-attachments"
-            type="file"
-            multiple
-            accept={ACCEPT}
-            className="sr-only"
-            onChange={(event) => void handleFiles(Array.from(event.target.files ?? []))}
-          />
-          <Button variant="secondary" onClick={() => input.current?.click()} disabled={busy || remaining <= 0}>
-            <Paperclip className="size-[1.125rem]" strokeWidth={1.75} aria-hidden />
-            เลือกไฟล์
-          </Button>
-        </div>
+            </>
+          }
+        />
       )}
 
       {uploads.length > 0 ? (
-        <ul className="flex flex-col gap-2" aria-label="ไฟล์ที่กำลังอัปโหลด">
+        <UploadProgressList>
           {uploads.map((item) => (
-            <li
+            <UploadProgress
               key={item.key}
-              className={cn(
-                'flex flex-col gap-2 rounded-input border px-4 py-3',
-                item.status === 'error' ? 'border-danger/40 bg-danger-soft/60' : 'border-border',
-              )}
-            >
-              <div className="flex items-center gap-3">
-                <p className="min-w-0 flex-1 truncate text-label font-medium">{item.name}</p>
-                <span className="shrink-0 text-caption text-muted-foreground tabular-nums">
-                  {item.status === 'sending'
-                    ? `${Math.round(item.progress * 100)}%`
-                    : item.status === 'verifying'
-                      ? 'กำลังตรวจสอบการจัดเก็บ…'
-                      : formatFileSize(item.size)}
-                </span>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={item.status === 'error' ? `ปิดข้อความของ ${item.name}` : `ยกเลิกการอัปโหลด ${item.name}`}
-                  disabled={item.status === 'verifying'}
-                  onClick={() => {
-                    const controller = controllers.current.get(item.key);
-                    if (controller) controller.abort();
-                    else dismiss(item.key);
-                  }}
-                >
-                  <X className="size-4" strokeWidth={1.75} aria-hidden />
-                </Button>
-              </div>
-              {item.status === 'error' ? (
-                <p role="alert" className="text-caption font-medium text-danger">
-                  ไม่ได้จัดเก็บไฟล์นี้: {item.message}
-                </p>
-              ) : (
-                <Progress value={item.progress * 100} label={`ความคืบหน้าการอัปโหลด ${item.name}`} />
-              )}
-            </li>
+              item={item}
+              onCancel={() => controllers.current.get(item.key)?.abort()}
+              onRemove={() => dismiss(item.key)}
+            />
           ))}
-        </ul>
+        </UploadProgressList>
       ) : null}
 
       {attachments.length > 0 ? (

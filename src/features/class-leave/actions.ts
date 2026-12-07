@@ -1,12 +1,11 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
-import { headers } from 'next/headers';
 import { runAction, type ActionResult } from '@/lib/actions';
 import { requireUserOrThrow } from '@/lib/auth/session';
 import { getDrive } from '@/lib/drive';
-import { getAppUrl } from '@/lib/env';
 import { validation } from '@/lib/errors';
+import { requestOrigin } from '@/lib/request-origin';
 import { RATE_LIMITS } from '@/lib/security/rate-limit';
 import { getDb } from '@/repositories/db';
 import type { RoutePreview } from '@/components/shared/approval-route';
@@ -40,15 +39,6 @@ function refresh(id?: string) {
   revalidatePath('/documents/approvals', 'layout');
   revalidatePath('/workspace');
   if (id) revalidatePath(`/class-leave/${id}`);
-}
-
-/** origin ของคำขอ — ใช้เปิด upload session (CORS ของ Google resumable upload ผูกกับ origin) */
-async function requestOrigin(): Promise<string> {
-  const store = await headers();
-  const origin = store.get('origin');
-  if (origin) return origin;
-  const host = store.get('x-forwarded-host') ?? store.get('host');
-  return host ? `${store.get('x-forwarded-proto') ?? 'https'}://${host}` : getAppUrl();
 }
 
 export interface SavedDraft {
