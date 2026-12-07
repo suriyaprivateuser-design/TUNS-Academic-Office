@@ -60,7 +60,6 @@ export default async function LoginPage({
   let personas: Awaited<ReturnType<typeof listDemoPersonas>> = [];
   let schoolName: string = SYSTEM.schoolNameTh;
   let adminContact: string | null = null;
-  let crest = false;
   if (storageReady) {
     try {
       await ensureReady();
@@ -68,7 +67,6 @@ export default async function LoginPage({
       const school = await getSchoolIdentity(db);
       schoolName = school.schoolName;
       adminContact = school.adminContact;
-      crest = school.crestFileId !== null;
       if (demoLogin) personas = await listDemoPersonas(db);
     } catch {
       // หน้า Login ต้องแสดงได้เสมอ แม้ที่เก็บข้อมูลยังไม่พร้อม
@@ -80,7 +78,7 @@ export default async function LoginPage({
     <main className="grid min-h-dvh lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]">
       <section className="flex flex-col bg-surface px-6 py-8 sm:px-10 lg:px-16">
         <div className="flex items-center gap-3">
-          <BrandMark crestUrl={crest ? '/api/public/school-crest' : null} className="size-11" />
+          <BrandMark className="size-11" />
           <div className="leading-tight">
             <p className="text-label font-bold text-foreground">{SYSTEM.nameEn}</p>
             <p className="text-caption text-muted-foreground">{SYSTEM.unitNameTh}</p>

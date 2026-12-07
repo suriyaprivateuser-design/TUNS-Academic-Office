@@ -20,7 +20,6 @@ export function AppShell({
   groups,
   user,
   schoolName,
-  crestUrl,
   launcher,
   unreadNotifications,
   defaultCollapsed,
@@ -30,7 +29,6 @@ export function AppShell({
   groups: NavGroup[];
   user: ClientUser;
   schoolName: string;
-  crestUrl: string | null;
   launcher: LauncherService[];
   unreadNotifications: number;
   defaultCollapsed: boolean;
@@ -68,7 +66,6 @@ export function AppShell({
           <Sidebar
             groups={groups}
             user={user}
-            crestUrl={crestUrl}
             collapsed={collapsed}
             onToggleCollapsed={toggleCollapsed}
             signOutAction={signOutAction}
@@ -80,7 +77,6 @@ export function AppShell({
             <Sidebar
               groups={groups}
               user={user}
-              crestUrl={crestUrl}
               collapsed={false}
               onNavigate={() => setMenuOpen(false)}
               signOutAction={signOutAction}

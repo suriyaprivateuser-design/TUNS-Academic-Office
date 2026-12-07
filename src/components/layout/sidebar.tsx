@@ -42,7 +42,6 @@ const itemClass = (active: boolean) =>
 export function Sidebar({
   groups,
   user,
-  crestUrl,
   collapsed,
   onToggleCollapsed,
   onNavigate,
@@ -50,7 +49,6 @@ export function Sidebar({
 }: {
   groups: readonly NavGroup[];
   user: ClientUser;
-  crestUrl: string | null;
   collapsed: boolean;
   /** ไม่ส่ง = ไม่แสดงปุ่มยุบ (เมนูบนมือถือ) */
   onToggleCollapsed?: () => void;
@@ -67,7 +65,7 @@ export function Sidebar({
     <div className="flex h-full flex-col">
       <div className={cn('flex h-[var(--topbar-height)] shrink-0 items-center', collapsed ? 'justify-center px-2' : 'px-4')}>
         <Link href={HOME_PATH} onClick={onNavigate} className="min-w-0 rounded-control" aria-label="ไปหน้าแรก">
-          <BrandLockup crestUrl={crestUrl} compact={collapsed} />
+          <BrandLockup compact={collapsed} />
         </Link>
       </div>
 

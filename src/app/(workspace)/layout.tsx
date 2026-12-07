@@ -44,7 +44,6 @@ export default async function WorkspaceLayout({ children }: { children: ReactNod
       groups={buildNavigation(user.permissions)}
       user={toClientUser(user)}
       schoolName={school.schoolName}
-      crestUrl={school.crestFileId ? '/api/public/school-crest' : null}
       launcher={launcher}
       unreadNotifications={unread}
       defaultCollapsed={cookieStore.get(SIDEBAR_COOKIE)?.value === 'collapsed'}
