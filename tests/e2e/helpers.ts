@@ -38,3 +38,19 @@ export async function expectNoHorizontalOverflow(page: Page): Promise<void> {
   );
   expect(overflow, 'horizontal overflow in px').toBeLessThanOrEqual(0);
 }
+
+/**
+ * ทำ `trigger` ที่เรียก Server Action แล้วรอจนคำขอนั้นตอบกลับครบ
+ *
+ * หน้าจอเปลี่ยนทันทีแบบ optimistic ก่อนที่การบันทึกจะเสร็จ การโหลดหน้าใหม่ระหว่างนั้นจึงได้ข้อมูลก่อนบันทึก
+ * (ผู้ใช้จริงที่กดโหลดใหม่ทันทีก็เห็นแบบเดียวกัน) — ใช้ตัวช่วยนี้ก่อน `page.reload()` หรือเปลี่ยนหน้า
+ * เมื่อไม่มีสัญญาณบนหน้าจอ (เช่น ข้อความแจ้ง) บอกว่าบันทึกเสร็จแล้ว
+ */
+export async function afterSaving(page: Page, trigger: () => Promise<unknown>): Promise<void> {
+  const answered = page.waitForResponse(
+    (response) => response.request().method() === 'POST' && 'next-action' in response.request().headers(),
+  );
+  await trigger();
+  const response = await answered;
+  await response.finished();
+}

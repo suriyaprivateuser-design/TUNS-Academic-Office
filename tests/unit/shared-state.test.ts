@@ -57,7 +57,7 @@ describe('SharedBlobStore', () => {
     const ref = await blobs.put('snapshot', text('one'));
     const pointer: BlobPointer = { ...ref, stamp: 100, lineage: ['parent'] };
 
-    expect(await blobs.point('snapshot', pointer)).toEqual(pointer);
+    expect(await blobs.point('snapshot', pointer)).toEqual({ seen: pointer, verified: true });
     expect(await blobs.head('snapshot')).toEqual(pointer);
   });
 
@@ -154,7 +154,7 @@ describe('SharedBlobStore', () => {
         channel.forcePointer('snapshot', first);
       }
     };
-    expect(await blobs.point('snapshot', second)).toEqual(second);
+    expect((await blobs.point('snapshot', second)).seen).toEqual(second);
     channel.beforeGet = null;
     expect(await blobs.head('snapshot')).toEqual(second);
     expect(channel.publishedVersions('snapshot')).toBe(3);
@@ -169,7 +169,115 @@ describe('SharedBlobStore', () => {
     channel.beforeGet = (key) => {
       if (key === 'pointer:snapshot') channel.forcePointer('snapshot', theirs);
     };
-    expect(await blobs.point('snapshot', mine)).toEqual(theirs);
+    expect(await blobs.point('snapshot', mine)).toEqual({ seen: theirs, verified: true });
+  });
+
+  describe('a first pointer that cannot be read back yet', () => {
+    it('is accepted, when the caller allows it, once every read came back empty', async () => {
+      const { blobs, channel, events } = store();
+      const ref = await blobs.put('snapshot', text('seed'));
+      const pointer: BlobPointer = { ...ref, stamp: 1, lineage: [] };
+
+      // instance ที่เพิ่งอ่านตัวชี้แล้วไม่พบ ยังอ่านไม่พบต่ออีกชั่วครู่ ทั้งที่การเขียนสำเร็จ
+      channel.unreadable = (key) => key === 'pointer:snapshot';
+      expect(await blobs.head('snapshot')).toBeNull();
+      expect(await blobs.point('snapshot', pointer, { missingOk: true })).toEqual({ seen: pointer, verified: false });
+      expect(blobs.stats.unverified).toBe(1);
+      expect(blobs.stats.failed).toBe(0);
+      expect(events).toContain('confirm-unverified');
+
+      channel.unreadable = null;
+      expect(await blobs.head('snapshot')).toEqual(pointer);
+    });
+
+    it('is still refused when the caller did not allow it', async () => {
+      const { blobs, channel, events } = store();
+      const ref = await blobs.put('snapshot', text('two'));
+      channel.unreadable = (key) => key === 'pointer:snapshot';
+      await expect(blobs.point('snapshot', { ...ref, stamp: 100, lineage: [] })).rejects.toBeInstanceOf(
+        SharedStateError,
+      );
+      expect(blobs.stats.unverified).toBe(0);
+      expect(events).toContain('confirm-failed');
+    });
+
+    it('is not accepted unseen once the instance has read a pointer under that key', async () => {
+      const { blobs, channel } = store();
+      const first = await publish(blobs, 'snapshot', 'one', 100);
+      expect(await blobs.head('snapshot')).toEqual(first);
+      const ref = await blobs.put('snapshot', text('two'));
+
+      // คีย์นี้เคยอ่านได้: การอ่านไม่พบหลังจากนั้นเป็นความผิดปกติ ไม่ใช่ “ยังอ่านไม่เห็น”
+      channel.unreadable = (key) => key === 'pointer:snapshot';
+      await expect(
+        blobs.point('snapshot', { ...ref, stamp: 101, lineage: [first.version] }, { missingOk: true }),
+      ).rejects.toBeInstanceOf(SharedStateError);
+      expect(blobs.stats.unverified).toBe(0);
+    });
+
+    it('is not accepted unseen once the key has shown any value', async () => {
+      const { blobs: other, channel } = store();
+      const older = await publish(other, 'snapshot', 'older', 100);
+      // instance ใหม่ที่ยังไม่เคยอ่านตัวชี้
+      const { blobs } = store(channel);
+      const ref = await blobs.put('snapshot', text('newer'));
+      const newer: BlobPointer = { ...ref, stamp: 101, lineage: [older.version] };
+
+      // ผู้อ่านยังได้ตัวชี้ก่อนหน้าตลอด: คีย์อ่านได้จริง จึงต้องเห็นค่าที่เขียนก่อนจะถือว่าสำเร็จ
+      channel.beforeGet = (key) => {
+        if (key === 'pointer:snapshot') channel.forcePointer('snapshot', older);
+      };
+      await expect(blobs.point('snapshot', newer, { missingOk: true })).rejects.toBeInstanceOf(SharedStateError);
+      expect(blobs.stats.unverified).toBe(0);
+    });
+  });
+
+  describe('notes of a version', () => {
+    it('keeps the pointer of a version under a label and reads it back', async () => {
+      const { blobs } = store();
+      const pointer = await publish(blobs, 'snapshot', 'one', 100);
+
+      expect(await blobs.noted('snapshot', 'at:100')).toBeNull();
+      expect(await blobs.note('snapshot', 'at:100', pointer)).toEqual(pointer);
+      expect(await blobs.noted('snapshot', 'at:100')).toEqual(pointer);
+      // ป้ายอื่นและ blob อื่นไม่เห็นบันทึกนี้
+      expect(await blobs.noted('snapshot', 'at:101')).toBeNull();
+      expect(await blobs.noted('other', 'at:100')).toBeNull();
+    });
+
+    it('writes the note again when the first write was dropped', async () => {
+      const { blobs, channel } = store();
+      const pointer = await publish(blobs, 'snapshot', 'one', 100);
+      channel.dropWrites = 1;
+      expect(await blobs.note('snapshot', 'at:100', pointer)).toEqual(pointer);
+    });
+
+    it('says so, without failing, when the note cannot be read back', async () => {
+      const { blobs, channel } = store();
+      const pointer = await publish(blobs, 'snapshot', 'one', 100);
+      channel.dropWrites = Number.POSITIVE_INFINITY;
+      expect(await blobs.note('snapshot', 'at:100', pointer)).toBeNull();
+    });
+
+    it('reports the version another instance noted under the same label, and leaves it there', async () => {
+      const { blobs, channel } = store();
+      const mine = await publish(blobs, 'snapshot', 'mine', 100);
+      const theirs: BlobPointer = { ...mine, version: 'their-version' };
+
+      // อีก instance เขียนบันทึกเดียวกันถัดจากเราทันที (เผยแพร่พร้อมกันโดยไม่เห็นกัน)
+      channel.beforeGet = (key) => {
+        if (key === 'note:snapshot:after:base') channel.values.set(key, JSON.stringify(theirs));
+      };
+      expect(await blobs.note('snapshot', 'after:base', mine)).toEqual(theirs);
+      channel.beforeGet = null;
+      expect(await blobs.noted('snapshot', 'after:base')).toEqual(theirs);
+    });
+
+    it('ignores a note it cannot understand', async () => {
+      const { blobs, channel } = store();
+      channel.values.set('note:snapshot:at:100', 'not json');
+      expect(await blobs.noted('snapshot', 'at:100')).toBeNull();
+    });
   });
 
   it('ignores a pointer it cannot understand', async () => {

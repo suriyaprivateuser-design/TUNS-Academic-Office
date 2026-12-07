@@ -59,6 +59,10 @@ export function getGoogleApiClient(): GoogleApiClient {
 const SHARED_STATE_WARNINGS = new Set([
   'channel-error',
   'confirm-failed',
+  'confirm-unverified',
+  'unconfirmed-write',
+  'note-unconfirmed',
+  'note-conflict',
   'gave-up',
   'diverged',
   'repaired',

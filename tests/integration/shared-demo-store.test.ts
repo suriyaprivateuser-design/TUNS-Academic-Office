@@ -21,6 +21,7 @@ import {
   FAST_SNAPSHOT_TIMINGS,
   MemoryChannel,
   SNAPSHOT_POINTER_KEY,
+  isVersionNote,
 } from '../fakes/shared-channel';
 import { PDF_BYTES } from '../helpers/context';
 import { FORM_SAMPLES } from '../helpers/form-samples';
@@ -117,7 +118,23 @@ describe('demo data shared between serverless instances', () => {
       expect(route.snapshot.stats.adoptions).toBe(2);
     });
 
-    it('waits for the last write of the user when the store still returns the previous version', async () => {
+    it('shows the last write of the user at once on an instance whose store still returns the previous version', async () => {
+      const page = instance();
+      const route = instance();
+      await addCategory(page, 'one');
+      expect(await categoryCodes(route)).toEqual(['one']);
+      const before = pointer();
+      await addCategory(page, 'two');
+
+      // ผู้อ่านยังได้ตัวชี้ก่อนหน้า (วัดบนโฮสต์จริงได้นานหลายวินาที): รับรุ่นนั้นจากบันทึกของรุ่นแทน ไม่ต้องรอ
+      channel.forcePointer('snapshot', before);
+      expect(await categoryCodes(route)).toEqual(['one', 'two']);
+      expect(route.snapshot.stats.jumps).toBe(1);
+      expect(route.snapshot.stats.waits).toBe(0);
+    });
+
+    it('waits for the last write of the user when its note cannot be read either', async () => {
+      const store = channel;
       const page = instance();
       const route = instance();
       await addCategory(page, 'one');
@@ -126,31 +143,48 @@ describe('demo data shared between serverless instances', () => {
       await addCategory(page, 'two');
       const after = pointer();
 
-      // ผู้อ่านยังได้ตัวชี้ก่อนหน้าอีกชั่วครู่ (cache กระจายค่าช้า)
-      channel.forcePointer('snapshot', before);
-      setTimeout(() => channel.forcePointer('snapshot', after), 25);
+      store.unreadable = isVersionNote;
+      store.forcePointer('snapshot', before);
+      setTimeout(() => store.forcePointer('snapshot', after), 25);
       expect(await categoryCodes(route)).toEqual(['one', 'two']);
       expect(route.snapshot.stats.waits).toBe(1);
     });
 
-    it('builds a write on the last write of the user even when the store is slow to show it', async () => {
+    it('builds a write on the last write of the user even when the store still returns the previous version', async () => {
       const page = instance();
       const route = instance();
       await addCategory(page, 'one');
       expect(await categoryCodes(route)).toEqual(['one']);
       const before = pointer();
       await addCategory(page, 'two');
-      const after = pointer();
 
       // คำขอถัดไปของผู้ใช้ไปถึง instance ที่ยังเห็นรุ่นก่อนหน้า แล้วเขียนทันที
       channel.forcePointer('snapshot', before);
-      setTimeout(() => channel.forcePointer('snapshot', after), 25);
       await addCategory(route, 'three');
 
       // การเขียนก่อนหน้าต้องไม่ถูกทับ
       for (const target of [page, route, instance()]) {
         expect(await categoryCodes(target)).toEqual(['one', 'three', 'two']);
       }
+    });
+
+    it('keeps the write of another user when the store still returns the version from before it', async () => {
+      const page = instance();
+      const route = instance();
+      await addCategory(page, 'one');
+      expect(await categoryCodes(route)).toEqual(['one']);
+      const before = pointer();
+      await addCategory(page, 'two');
+      channel.forcePointer('snapshot', before);
+
+      // ผู้ใช้อีกคน (ไม่มีเครื่องหมายการเขียนของคนแรก) เขียนบน instance ที่ยังเห็นรุ่นก่อนหน้า
+      mark = undefined;
+      await addCategory(route, 'three');
+      expect(route.snapshot.stats.overtaken).toBe(1);
+      for (const target of [page, route, instance()]) {
+        expect(await categoryCodes(target)).toEqual(['one', 'three', 'two']);
+      }
+      expect(page.snapshot.stats.diverged + route.snapshot.stats.diverged).toBe(0);
     });
 
     it('refuses a write, rather than replace the last write of the user, while that write stays invisible', async () => {
@@ -161,6 +195,7 @@ describe('demo data shared between serverless instances', () => {
       const before = pointer();
       await addCategory(page, 'two');
       const after = pointer();
+      channel.unreadable = isVersionNote;
       channel.forcePointer('snapshot', before);
 
       // ความหมายเดียวกับ Write Gateway ที่ไม่ว่าง: ยังไม่ได้บันทึกอะไร ให้ผู้ใช้ลองใหม่
@@ -438,12 +473,10 @@ describe('demo data shared between serverless instances', () => {
       expect(await route.drive.getItem(folder.id)).not.toBeNull();
       const before = pointer();
       const session = await page.drive.createUploadSession({ ...upload(PDF_BYTES.byteLength), parentId: folder.id });
-      const after = pointer();
       const sessionId = session.uploadUrl.split('/').pop() as string;
 
       // เบราว์เซอร์ส่งไฟล์ทันทีหลังเปิด session แต่ instance ที่รับไฟล์ยังอ่านได้ตัวชี้ก่อนหน้า
       channel.forcePointer('snapshot', before);
-      setTimeout(() => channel.forcePointer('snapshot', after), 25);
       expect(await route.drive.peekSession(sessionId)).toEqual({ size: PDF_BYTES.byteLength, fileId: 'file-1' });
       const item = await route.drive.receiveSessionUpload(sessionId, PDF_BYTES);
 

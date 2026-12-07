@@ -12,8 +12,12 @@ export class MemoryChannel implements SharedStateChannel {
   readonly setKeys: string[] = [];
   /** จำนวนการเขียนถัดไปที่จะถูกทิ้งเงียบ ๆ (Infinity = ทิ้งทุกครั้ง) */
   dropWrites = 0;
+  /** การเขียนคีย์ที่เข้าเงื่อนไขนี้ถูกทิ้งเงียบ ๆ */
+  dropKeys: ((key: string) => boolean) | null = null;
   /** true = การอ่านทุกครั้งคืน null เหมือนอ่านไม่สำเร็จ */
   failReads = false;
+  /** การอ่านคีย์ที่เข้าเงื่อนไขนี้คืน null (เช่น บันทึกของรุ่นที่หายไปจาก cache) */
+  unreadable: ((key: string) => boolean) | null = null;
   /** ถูกเรียกก่อนอ่านทุกครั้ง — ใช้แทรกเหตุการณ์จาก instance อื่นระหว่างทาง */
   beforeGet: ((key: string) => Promise<void> | void) | null = null;
   /** ถูกเรียกก่อนเขียนทุกครั้ง — ใช้หน่วงการเขียนเพื่อดูสิ่งที่เกิดระหว่างทาง */
@@ -40,7 +44,7 @@ export class MemoryChannel implements SharedStateChannel {
 
   async get(key: string): Promise<string | null> {
     await this.beforeGet?.(key);
-    if (this.failReads) return null;
+    if (this.failReads || this.unreadable?.(key)) return null;
     this.settle();
     return this.values.get(key) ?? null;
   }
@@ -48,6 +52,7 @@ export class MemoryChannel implements SharedStateChannel {
   async set(key: string, value: string): Promise<void> {
     await this.beforeSet?.(key);
     this.setKeys.push(key);
+    if (this.dropKeys?.(key)) return;
     if (this.dropWrites > 0) {
       this.dropWrites -= 1;
       return;
@@ -79,6 +84,51 @@ export class MemoryChannel implements SharedStateChannel {
   }
 }
 
+/** true เมื่อคีย์เป็นบันทึกของรุ่น (คีย์ที่เขียนครั้งเดียว ตาม stamp หรือตามรุ่นที่ต่อยอดมา) */
+export const isVersionNote = (key: string) => key.startsWith('note:');
+
+/**
+ * ไคลเอนต์ cache ของหนึ่ง instance ที่ “จำผลการอ่าน” ไว้ชั่วครู่ — เลียนแบบสิ่งที่วัดได้บน Vercel Runtime Cache:
+ *   - instance ที่เคยอ่านคีย์หนึ่งแล้ว ยังอ่านได้ค่าเดิมอีกชั่วครู่ แม้ instance อื่นเขียนค่าใหม่ไปแล้ว
+ *   - instance ที่เคยอ่านคีย์หนึ่งแล้ว “ไม่พบ” ยังอ่านไม่พบต่ออีกชั่วครู่ แม้ตัวเองเพิ่งเขียนคีย์นั้น
+ *   - การเขียนของ instance เองทับค่าที่จำไว้ (ผู้เขียนอ่านเห็นค่าที่ตนเขียนทันที) ยกเว้นกรณี “ไม่พบ” ข้างต้น
+ *   - คีย์ที่ instance นี้ยังไม่เคยอ่าน อ่านเห็นค่าล่าสุดทันที
+ */
+export class StickyReadChannel implements SharedStateChannel {
+  readonly label = 'sticky test channel';
+  private readonly remembered = new Map<string, { value: string | null; until: number }>();
+
+  constructor(
+    readonly origin: MemoryChannel,
+    /** เวลาที่ผลการอ่านถูกจำไว้ (ms) */
+    readonly stickMs: number,
+  ) {}
+
+  isShared(): boolean {
+    return this.origin.isShared();
+  }
+
+  private recall(key: string): { value: string | null } | null {
+    const hit = this.remembered.get(key);
+    return hit && hit.until > Date.now() ? hit : null;
+  }
+
+  async get(key: string): Promise<string | null> {
+    const hit = this.recall(key);
+    if (hit) return hit.value;
+    const value = await this.origin.get(key);
+    this.remembered.set(key, { value, until: Date.now() + this.stickMs });
+    return value;
+  }
+
+  async set(key: string, value: string): Promise<void> {
+    await this.origin.set(key, value);
+    const hit = this.recall(key);
+    if (hit && hit.value === null) return;
+    this.remembered.set(key, { value, until: Date.now() + this.stickMs });
+  }
+}
+
 /** ระยะรอแบบสั้นสำหรับการทดสอบ (โครงสร้างเดียวกับค่าจริง) */
 export const FAST_BLOB_OPTIONS: BlobStoreOptions = {
   confirmDelaysMs: [0, 5, 10, 20, 40],
@@ -97,6 +147,6 @@ export const FAST_SNAPSHOT_TIMINGS: Partial<SnapshotTimings> = {
   headRetryDelaysMs: [5, 10],
 };
 
-export const TEST_MESSAGES: SnapshotMessages = { busy: 'busy', failed: 'failed' };
+export const TEST_MESSAGES: SnapshotMessages = { busy: 'busy', failed: 'failed', unconfirmed: 'unconfirmed' };
 
 export const SNAPSHOT_POINTER_KEY = 'pointer:snapshot';

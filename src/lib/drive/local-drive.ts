@@ -49,6 +49,8 @@ export const SHARED_DEMO_MAX_FILE_BYTES = 4 * 1024 * 1024;
 const SHARED_MESSAGES: SnapshotMessages = {
   busy: 'ระบบกำลังจัดเก็บไฟล์อื่นอยู่ กรุณาลองใหม่อีกครั้งในอีกสักครู่',
   failed: 'จัดเก็บไฟล์สาธิตลงที่เก็บร่วมไม่สำเร็จ กรุณาลองใหม่อีกครั้ง',
+  unconfirmed:
+    'ระบบยืนยันการจัดเก็บไฟล์สาธิตไม่ได้ ไฟล์นี้อาจถูกจัดเก็บแล้ว กรุณาโหลดหน้าใหม่เพื่อตรวจสอบก่อนส่งไฟล์ซ้ำ',
 };
 
 function delay(ms: number): Promise<void> {

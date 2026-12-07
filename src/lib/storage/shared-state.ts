@@ -12,10 +12,14 @@
  *
  * ช่องทางที่ใช้บน Vercel คือ Runtime Cache ซึ่งเป็น cache ไม่ใช่ฐานข้อมูล สิ่งที่ต้องรับมือ:
  *   - ค่าหายได้ทุกเมื่อ และไคลเอนต์ “ล้มเหลวแบบเงียบ” (อ่านไม่สำเร็จ = null, เขียนไม่สำเร็จ = ไม่แจ้ง)
- *   - ค่าที่เพิ่งเขียนอาจยังอ่านไม่เห็นทันที และการอ่านคีย์ที่ถูกเขียนทับอาจได้ค่าก่อนหน้าอยู่ชั่วครู่
+ *   - การอ่านคีย์ที่ถูกเขียนทับอาจได้ค่าก่อนหน้าอยู่หลายวินาที (วัดบน Vercel ได้ถึงราว 3.5 วินาที)
+ *     และ instance ที่เคยอ่านคีย์หนึ่งแล้ว “ไม่พบ” อาจยังอ่านไม่พบต่ออีกหลายวินาทีหลังคีย์นั้นถูกเขียน
+ *     ส่วนคีย์ที่เพิ่งถูกเขียนครั้งแรกและผู้อ่านยังไม่เคยอ่านมาก่อน อ่านเห็นได้ทันที
  *   - ไม่มี compare-and-set
  * จึงออกแบบให้ (1) เนื้อหาทุกรุ่นอยู่ในคีย์ที่เขียนครั้งเดียว ไม่ถูกเขียนทับ (2) มีคีย์เดียวที่ถูกเขียนทับคือตัวชี้
  * ซึ่งมีเลขลำดับ (stamp) ให้ผู้อ่านรู้ว่าค่าที่อ่านได้เก่ากว่าที่ตนมีหรือไม่ (3) การเขียนทุกครั้งอ่านกลับมายืนยัน
+ * (4) ทุกรุ่นมี “บันทึกของรุ่น” ในคีย์ที่เขียนครั้งเดียว ให้ instance ที่รู้ว่าต้องการรุ่นใดไปรับรุ่นนั้นได้ตรง ๆ
+ * โดยไม่ต้องรอให้ตัวชี้อ่านได้ค่าใหม่
  */
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
@@ -55,9 +59,16 @@ export interface BlobPointer extends BlobRef {
 }
 
 export class SharedStateError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
+  /**
+   * true = คำสั่งเขียนตัวชี้ถูกส่งไปแล้วแต่ยืนยันผลไม่ได้: รุ่นใหม่อาจปรากฏต่อ instance อื่นภายหลัง
+   * (ผู้เรียกต้องไม่บอกผู้ใช้ว่า “ยังไม่ได้บันทึก” เพราะการทำรายการซ้ำอาจได้ข้อมูลซ้ำ)
+   */
+  readonly ambiguous: boolean;
+
+  constructor(message: string, options?: { cause?: unknown; ambiguous?: boolean }) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'SharedStateError';
+    this.ambiguous = options?.ambiguous === true;
   }
 }
 
@@ -72,18 +83,24 @@ export interface BlobStoreOptions {
   confirmDelaysMs?: readonly number[];
   /** รอบที่เขียนซ้ำเมื่อยังอ่านไม่เห็น เผื่อการเขียนครั้งก่อนถูกทิ้ง */
   rewriteRounds?: readonly number[];
+  /** รอบ (นับจาก 0) ที่เลิกรอ เมื่อผู้เรียกยอมรับการเขียนที่ยังอ่านกลับได้ “ไม่มีค่า” (ดู `point`) */
+  missingOkRound?: number;
   onEvent?: SharedStateEventSink;
 }
 
 /** จำนวนอักขระ base64 ต่อชิ้น — เล็กกว่าขีดจำกัดขนาดรายการของ cache ทั่วไปมาก */
 const CHUNK_CHARS = 240_000;
-/** รวมประมาณ 2.4 วินาที */
-const CONFIRM_DELAYS_MS = [0, 40, 80, 160, 320, 640, 1_200];
+/** รวมประมาณ 3.9 วินาที — นานกว่าเวลาที่ผู้เขียนเคยต้องรอกว่าจะอ่านเห็นตัวชี้ของตัวเอง (วัดได้ไม่เกิน 0.3 วินาที) */
+const CONFIRM_DELAYS_MS = [0, 40, 80, 160, 320, 640, 1_200, 1_500];
 const REWRITE_ROUNDS = [3, 5];
+/** หลังรอบนี้ (ราว 0.3 วินาที และเขียนซ้ำแล้วหนึ่งครั้ง) */
+const MISSING_OK_ROUND = 3;
+const NOTE_ATTEMPTS = 2;
 const MAX_LINEAGE = 64;
 
 const pointerKey = (name: string) => `pointer:${name}`;
 const chunkKey = (name: string, version: string, index: number) => `chunk:${name}:${version}:${index}`;
+const noteKey = (name: string, label: string) => `note:${name}:${label}`;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -144,13 +161,37 @@ export interface BlobStoreStats {
   slowestConfirmMs: number;
   /** จำนวนการเขียนที่ยืนยันไม่ได้ */
   failed: number;
+  /** จำนวนการเขียนตัวชี้ครั้งแรกที่ยอมรับทั้งที่ยังอ่านกลับไม่เห็น */
+  unverified: number;
+}
+
+export interface PointOptions {
+  /**
+   * true = ถ้า instance นี้ยังไม่เคยอ่านตัวชี้นี้ได้ค่าใดเลย และอ่านกลับได้ “ไม่มีค่า” ทุกครั้ง ให้ถือว่าเขียนแล้ว
+   * โดยไม่รอจนครบเวลา (ผลลัพธ์บอกว่า `verified: false`)
+   *
+   * instance ที่อ่านตัวชี้แล้วไม่พบ (เช่น instance แรกหลัง deploy) มักยังอ่านไม่พบต่ออีกหลายวินาทีทั้งที่เขียนแล้ว
+   * และ instance อื่นอ่านเห็นแล้ว — ผู้เรียกต้องมีหลักฐานอื่นว่าที่เก็บรับการเขียนอยู่ (เช่น คีย์อื่นที่เพิ่งเขียนและอ่านกลับได้)
+   * เมื่อ instance เคยอ่านตัวชี้ได้ค่าแล้ว การอ่านไม่พบถือเป็นความผิดปกติเสมอ
+   */
+  missingOk?: boolean;
+}
+
+export interface PointResult {
+  /** ตัวชี้ที่อ่านเห็น (ของผู้เรียกเอง หรือรุ่นที่ใหม่กว่าของ instance อื่น) — เมื่อ `verified` เป็น false คือตัวชี้ที่เขียน */
+  seen: BlobPointer;
+  /** false = เขียนแล้วแต่ยังอ่านกลับไม่เห็น (ดู `PointOptions.missingOk`) */
+  verified: boolean;
 }
 
 export class SharedBlobStore {
-  readonly stats: BlobStoreStats = { confirmed: 0, delayed: 0, slowestConfirmMs: 0, failed: 0 };
+  readonly stats: BlobStoreStats = { confirmed: 0, delayed: 0, slowestConfirmMs: 0, failed: 0, unverified: 0 };
   private readonly confirmDelaysMs: readonly number[];
   private readonly rewriteRounds: ReadonlySet<number>;
+  private readonly missingOkRound: number;
   private readonly onEvent: SharedStateEventSink | undefined;
+  /** คีย์ตัวชี้ที่ instance นี้เคยอ่านได้ค่า (อ่านได้จริง — หลังจากนั้นการอ่านไม่พบถือเป็นความผิดปกติ) */
+  private readonly readable = new Set<string>();
 
   constructor(
     readonly channel: SharedStateChannel,
@@ -158,12 +199,16 @@ export class SharedBlobStore {
   ) {
     this.confirmDelaysMs = options.confirmDelaysMs ?? CONFIRM_DELAYS_MS;
     this.rewriteRounds = new Set(options.rewriteRounds ?? REWRITE_ROUNDS);
+    this.missingOkRound = options.missingOkRound ?? MISSING_OK_ROUND;
     this.onEvent = options.onEvent;
   }
 
   /** ตัวชี้ที่อ่านได้ของ blob — null เมื่อยังไม่มี หมดอายุ หรืออ่านไม่สำเร็จ (อาจเป็นค่าก่อนหน้าของตัวชี้ได้) */
   async head(name: string): Promise<BlobPointer | null> {
-    return parsePointer(await this.channel.get(pointerKey(name)));
+    const key = pointerKey(name);
+    const raw = await this.channel.get(key);
+    if (raw !== null) this.readable.add(key);
+    return parsePointer(raw);
   }
 
   /** เนื้อหาของรุ่นที่ระบุ — null เมื่อชิ้นส่วนใดยังอ่านไม่เห็น/หายไป หรือเนื้อหาไม่ตรงกับ checksum */
@@ -200,7 +245,7 @@ export class SharedBlobStore {
     };
     await Promise.all(
       pieces.map((piece, index) =>
-        this.confirmedSet('chunk', chunkKey(name, ref.version, index), piece, (seen) => seen === piece),
+        this.confirmedSet('chunk', chunkKey(name, ref.version, index), piece, (seen) => seen === piece, false),
       ),
     );
     return ref;
@@ -211,12 +256,49 @@ export class SharedBlobStore {
    * คืนตัวชี้ที่อ่านเห็น (ผู้เรียกตรวจเองว่าเป็นของตนหรือของ instance อื่น)
    * ระหว่างรอ การอ่านอาจได้ตัวชี้ก่อนหน้า ซึ่งไม่นับเป็นความล้มเหลว
    */
-  async point(name: string, pointer: BlobPointer): Promise<BlobPointer> {
-    const seen = await this.confirmedSet('pointer', pointerKey(name), JSON.stringify(pointer), (raw) => {
-      const current = parsePointer(raw);
-      return current !== null && (current.version === pointer.version || isNewerPointer(current, pointer));
-    });
-    return parsePointer(seen) as BlobPointer;
+  async point(name: string, pointer: BlobPointer, options: PointOptions = {}): Promise<PointResult> {
+    const key = pointerKey(name);
+    const result = await this.confirmedSet(
+      'pointer',
+      key,
+      JSON.stringify(pointer),
+      (raw) => {
+        const current = parsePointer(raw);
+        return current !== null && (current.version === pointer.version || isNewerPointer(current, pointer));
+      },
+      options.missingOk === true && !this.readable.has(key),
+    );
+    return { seen: parsePointer(result.seen) as BlobPointer, verified: result.verified };
+  }
+
+  /**
+   * บันทึกของรุ่น: เก็บตัวชี้ของรุ่นไว้ในคีย์ที่เขียนครั้งเดียว (เช่น ตาม stamp หรือตามรุ่นที่ต่อยอดมา)
+   * เป็นข้อมูลเสริมเท่านั้น — เขียนไม่สำเร็จไม่ถือว่าการเผยแพร่ล้มเหลว
+   * คืนตัวชี้ที่อ่านกลับได้จากคีย์นั้น (ของ instance อื่นถ้าถูกเขียนพร้อมกัน) หรือ null เมื่ออ่านกลับไม่เห็น
+   */
+  async note(name: string, label: string, pointer: BlobPointer): Promise<BlobPointer | null> {
+    const key = noteKey(name, label);
+    const value = JSON.stringify(pointer);
+    let seen: BlobPointer | null = null;
+    try {
+      for (let attempt = 0; attempt < NOTE_ATTEMPTS && seen === null; attempt += 1) {
+        await this.channel.set(key, value);
+        seen = parsePointer(await this.channel.get(key));
+      }
+    } catch {
+      // ช่องทางที่โยนข้อผิดพลาด: ถือว่าไม่มีบันทึก
+      return null;
+    }
+    return seen;
+  }
+
+  /** ตัวชี้ในบันทึกของรุ่น — null เมื่อไม่มี หมดอายุ หรืออ่านไม่สำเร็จ */
+  async noted(name: string, label: string): Promise<BlobPointer | null> {
+    try {
+      return parsePointer(await this.channel.get(noteKey(name, label)));
+    } catch {
+      return null;
+    }
   }
 
   /** เขียนค่า แล้วอ่านกลับจนกว่าจะเห็นค่าที่ยอมรับได้ — คืนค่าที่อ่านเห็น */
@@ -225,9 +307,12 @@ export class SharedBlobStore {
     key: string,
     value: string,
     accepted: (seen: string | null) => boolean,
-  ): Promise<string> {
+    missingOk: boolean,
+  ): Promise<{ seen: string; verified: boolean }> {
     const startedAt = Date.now();
     let failure: unknown;
+    /** เคยอ่านกลับได้ค่าใดค่าหนึ่ง (แม้ไม่ใช่ค่าที่ยอมรับ) — ถ้าเคย แปลว่าคีย์นี้อ่านได้จริง ต้องรอจนเห็นค่าที่เขียน */
+    let sawValue = false;
     for (let round = 0; round < this.confirmDelaysMs.length; round += 1) {
       const wait = this.confirmDelaysMs[round] as number;
       if (wait > 0) await delay(wait);
@@ -236,8 +321,13 @@ export class SharedBlobStore {
         let seen = await this.channel.get(key);
         // เขียนซ้ำเฉพาะเมื่อยังอ่านไม่เห็น: การเขียนครั้งก่อนอาจถูกทิ้ง หรือถูกค่าที่เก่ากว่าเขียนทับ
         if (!accepted(seen) && this.rewriteRounds.has(round)) {
+          if (seen !== null) sawValue = true;
           await this.channel.set(key, value);
           seen = await this.channel.get(key);
+        }
+        if (seen !== null) {
+          sawValue = true;
+          if (kind === 'pointer') this.readable.add(key);
         }
         if (seen !== null && accepted(seen)) {
           this.stats.confirmed += 1;
@@ -247,7 +337,17 @@ export class SharedBlobStore {
             this.stats.slowestConfirmMs = Math.max(this.stats.slowestConfirmMs, waitedMs);
             this.onEvent?.('confirm-delayed', { kind, rounds: round + 1, waitedMs, chars: value.length });
           }
-          return seen;
+          return { seen, verified: true };
+        }
+        if (missingOk && !sawValue && round >= this.missingOkRound) {
+          this.stats.unverified += 1;
+          this.onEvent?.('confirm-unverified', {
+            kind,
+            rounds: round + 1,
+            waitedMs: Date.now() - startedAt,
+            chars: value.length,
+          });
+          return { seen: value, verified: false };
         }
       } catch (error) {
         failure = error;
@@ -262,6 +362,8 @@ export class SharedBlobStore {
     });
     throw new SharedStateError(`shared state write could not be confirmed (${this.channel.label})`, {
       cause: failure,
+      // ชิ้นส่วนที่ยืนยันไม่ได้ยังไม่มีตัวชี้ใดชี้ถึง จึงไม่มีใครเห็น — ตัวชี้ที่ยืนยันไม่ได้อาจถูกเขียนไปแล้ว
+      ambiguous: kind === 'pointer',
     });
   }
 }

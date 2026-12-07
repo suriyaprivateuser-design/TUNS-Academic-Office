@@ -4,15 +4,20 @@
  * ข้อมูลสาธิตทั้งหมด (ฐานข้อมูล + สารบัญไฟล์) ถูกเก็บเป็น snapshot เดียวในที่เก็บร่วม (SharedBlobStore)
  * แต่ละ instance ถือสำเนาในหน่วยความจำ ดึงรุ่นใหม่ก่อนอ่าน และเผยแพร่รุ่นใหม่หลังเขียน
  *
- * ที่เก็บร่วมเป็น cache: ไม่มีตัวล็อก ไม่มี compare-and-set และค่าที่เพิ่งเขียนอาจยังอ่านไม่เห็นทันที
- * (การอ่านตัวชี้อาจได้รุ่นก่อนหน้าอยู่ชั่วครู่) กติกาที่ใช้รับมือ:
+ * ที่เก็บร่วมเป็น cache: ไม่มีตัวล็อก ไม่มี compare-and-set และการอ่านตัวชี้ (คีย์เดียวที่ถูกเขียนทับ)
+ * อาจได้รุ่นก่อนหน้าอยู่หลายวินาที (วัดบน Vercel ได้ถึงราว 3.5 วินาที) กติกาที่ใช้รับมือ:
  *
  *   1. ทุกรุ่นมีเลขลำดับ (stamp) ที่เพิ่มขึ้นเสมอ — instance รับเฉพาะรุ่นที่ใหม่กว่าที่ถืออยู่ ไม่ถอยกลับไปรุ่นเก่า
  *   2. หลังผู้ใช้เขียนข้อมูล ระบบจำ stamp ของการเขียนนั้นไว้กับผู้ใช้ (cookie) คำขอถัดไปของผู้ใช้คนเดิม
- *      ไม่ว่าจะไปถึง instance ใด จะรอจน instance นั้นถือรุ่นที่ใหม่อย่างน้อยเท่า stamp นั้นก่อนอ่านหรือเขียน
- *   3. ก่อนย้ายตัวชี้ ตรวจว่ามีรุ่นที่ใหม่กว่ารุ่นตั้งต้นหรือไม่ และหลังย้าย อ่านกลับมายืนยัน
- *      ถ้า instance อื่นเผยแพร่ตัดหน้า จะย้อนการเขียน รับรุ่นนั้น แล้วทำซ้ำบนข้อมูลล่าสุด
- *   4. ถ้าตัวชี้ในที่เก็บร่วมเก่ากว่ารุ่นที่ถืออยู่ต่อเนื่อง จะเขียนตัวชี้ซ้ำ เพื่อให้ทุก instance ลงเอยที่รุ่นเดียวกัน
+ *      ไม่ว่าจะไปถึง instance ใด จะอ่านและเขียนบนรุ่นที่ใหม่อย่างน้อยเท่า stamp นั้น
+ *      instance ที่ยังไม่เห็นรุ่นนั้นผ่านตัวชี้ จะรับรุ่นนั้นตรง ๆ จาก “บันทึกของรุ่น” (คีย์ที่เขียนครั้งเดียว ตาม stamp)
+ *      ถ้ายังไม่ได้อีก จึงรอตัวชี้ภายในเวลาที่กำหนด
+ *   3. ก่อนย้ายตัวชี้ ตรวจว่ามีรุ่นที่ใหม่กว่ารุ่นตั้งต้นหรือไม่ ทั้งจากตัวชี้และจากบันทึก “รุ่นถัดจากรุ่นตั้งต้น”
+ *      และหลังย้าย อ่านกลับมายืนยัน ถ้า instance อื่นเผยแพร่ตัดหน้า จะย้อนการเขียน รับรุ่นนั้น แล้วทำซ้ำบนข้อมูลล่าสุด
+ *   4. ถ้าตัวชี้ในที่เก็บร่วมเก่ากว่ารุ่นที่ถืออยู่ต่อเนื่องนานเกินช่วงที่การอ่านอาจได้ค่าเก่า จะเขียนตัวชี้ซ้ำ
+ *      เพื่อให้ทุก instance ลงเอยที่รุ่นเดียวกัน
+ *   5. ข้อมูลตั้งต้น (รุ่นแรกของ instance ที่ไม่พบข้อมูลใด) ใช้ stamp ต่ำสุดเสมอ: ถ้า instance หนึ่งเติมข้อมูลตั้งต้นซ้ำ
+ *      ทั้งที่มีข้อมูลอยู่แล้ว (เพราะอ่านตัวชี้ไม่เห็น) ข้อมูลตั้งต้นนั้นจะไม่ถูกมองว่าใหม่กว่าข้อมูลที่ผู้ใช้เขียนไว้
  *
  * ข้อจำกัดที่เหลือ (ยอมรับได้สำหรับเว็บสาธิตเท่านั้น — ระบบจริงใช้ LockService ของ Apps Script):
  * ถ้าสอง instance เขียนพร้อมกันภายในช่วงที่ยังมองไม่เห็นกัน การเขียนหนึ่งรายการอาจหายได้
@@ -22,6 +27,7 @@ import 'server-only';
 import { randomUUID } from 'node:crypto';
 import { AppError } from '@/lib/errors';
 import {
+  SharedStateError,
   isNewerPointer,
   type BlobPointer,
   type SharedBlobStore,
@@ -33,6 +39,13 @@ const HEALTH_BLOB = 'health-check';
 /** จำนวนรุ่นก่อนหน้าที่จำไว้ในตัวชี้ */
 const LINEAGE_LENGTH = 32;
 const SNAPSHOT_FORMAT = 2;
+/** stamp ของข้อมูลตั้งต้น — ต่ำกว่า stamp ของการเขียนทุกครั้ง (ซึ่งเป็นเวลาเป็น ms) */
+export const SEED_STAMP = 1;
+
+/** บันทึกของรุ่นตาม stamp: ให้ instance ที่รู้ stamp ของการเขียนล่าสุดของผู้ใช้ไปรับรุ่นนั้นได้ตรง ๆ */
+const stampNote = (stamp: number) => `at:${stamp}`;
+/** บันทึก “รุ่นถัดจากรุ่นนี้”: ให้ผู้เขียนที่ยังอ่านตัวชี้ได้ค่าเก่ารู้ว่ารุ่นตั้งต้นของตนถูกต่อยอดไปแล้ว */
+const successorNote = (version: string) => `after:${version}`;
 
 /** ส่วนหนึ่งของ snapshot (เช่น ฐานข้อมูล หรือสารบัญไฟล์) ที่ adapter เป็นเจ้าของ */
 export interface SnapshotPart {
@@ -53,7 +66,7 @@ export interface SnapshotTimings {
   writeWaitMs: readonly number[];
   /** หลังเลิกรอ ยังปฏิเสธการเขียนต่ออีกนานเท่านี้ ก่อนยอมเขียนบนข้อมูลที่มี */
   writeBlockMs: number;
-  /** ตัวชี้ในที่เก็บร่วมเก่ากว่าที่ถืออยู่นานเท่านี้ จึงเขียนตัวชี้ซ้ำ */
+  /** ตัวชี้ในที่เก็บร่วมเก่ากว่าที่ถืออยู่นานเท่านี้ จึงเขียนตัวชี้ซ้ำ (ต้องนานกว่าช่วงที่การอ่านอาจได้ค่าเก่า) */
   repairAfterMs: number;
   /** ตัวชี้ที่อ่านเนื้อหาไม่ได้นานเท่านี้ ถือว่าใช้ไม่ได้ (ชิ้นส่วนหายจาก cache) */
   deadAfterMs: number;
@@ -69,14 +82,18 @@ export interface SnapshotTimings {
   maxWriteAttempts: number;
 }
 
+/**
+ * ค่าที่ตั้งตามที่วัดได้จริงบน Vercel Runtime Cache: การอ่านตัวชี้ได้ค่าเก่านานสุดราว 3.5 วินาที
+ * ระยะรอของการอ่านรวมราว 5 วินาที และของการเขียนราว 8 วินาที (ปกติไม่ต้องรอ เพราะรับรุ่นจากบันทึกของรุ่นได้ตรง ๆ)
+ */
 export const DEFAULT_SNAPSHOT_TIMINGS: SnapshotTimings = {
   checkIntervalMs: 500,
   behindCheckIntervalMs: 100,
-  readWaitMs: [0, 40, 80, 160, 320, 500, 500, 500],
-  writeWaitMs: [0, 40, 80, 160, 320, 500, 500, 500, 500, 500, 500, 500],
+  readWaitMs: [0, 40, 80, 120, 200, 300, 400, 500, 600, 700, 700, 700, 700],
+  writeWaitMs: [0, 40, 80, 120, 200, 300, 400, 500, 600, 700, 700, 700, 700, 750, 750, 750, 750],
   writeBlockMs: 8_000,
-  repairAfterMs: 1_000,
-  deadAfterMs: 3_000,
+  repairAfterMs: 10_000,
+  deadAfterMs: 8_000,
   coldStartAttempts: 3,
   coldStartDelayMs: 120,
   payloadRetryDelaysMs: [60, 120, 240, 480],
@@ -94,8 +111,10 @@ export interface SnapshotOptions {
 export interface SnapshotMessages {
   /** มี instance อื่นกำลังเขียน หรือยังไม่เห็นการเขียนล่าสุดของผู้ใช้ — ยังไม่ได้บันทึกอะไร ให้ลองใหม่ */
   busy: string;
-  /** เขียนลงที่เก็บร่วมไม่สำเร็จ */
+  /** เขียนลงที่เก็บร่วมไม่สำเร็จ — ยังไม่ได้บันทึกอะไร */
   failed: string;
+  /** ส่งคำสั่งเขียนไปแล้วแต่ยืนยันผลไม่ได้ — รายการอาจถูกบันทึกแล้ว ให้ผู้ใช้ตรวจสอบก่อนทำซ้ำ */
+  unconfirmed: string;
 }
 
 export interface SnapshotWriteOptions {
@@ -137,6 +156,10 @@ export class SharedSnapshot {
     waits: 0,
     slowestWaitMs: 0,
     gaveUp: 0,
+    /** จำนวนครั้งที่รับรุ่นตรง ๆ จากบันทึกของรุ่น (ตัวชี้ยังอ่านได้ค่าเก่า) */
+    jumps: 0,
+    /** จำนวนบันทึกของรุ่นที่เขียนแล้วอ่านกลับไม่เห็น */
+    notesUnconfirmed: 0,
     overtaken: 0,
     diverged: 0,
     repaired: 0,
@@ -174,7 +197,7 @@ export class SharedSnapshot {
     this.onEvent = options.onEvent;
   }
 
-  /** stamp ของรุ่นที่ instance นี้ถืออยู่ — ค่าที่ต้องจำไว้กับผู้ใช้หลังเขียนสำเร็จ */
+  /** stamp ของรุ่นที่ instance นี้ถืออยู่ — ค่าที่ต้องจำไว้กับผู้ใช้หลังเขียนสำเร็จ (ข้อมูลตั้งต้น = SEED_STAMP) */
   get stamp(): number | undefined {
     return this.head?.stamp;
   }
@@ -202,14 +225,17 @@ export class SharedSnapshot {
     }
     const interval = behind ? this.timings.behindCheckIntervalMs : this.timings.checkIntervalMs;
     await this.exclusive(async () => {
-      if (this.isColdStart() || Date.now() - this.lastCheckedAt >= interval) await this.sync();
+      if (!this.isColdStart() && Date.now() - this.lastCheckedAt < interval) return;
+      if (required !== undefined && behind) await this.catchUp(required);
+      else await this.sync();
     });
   }
 
   /**
    * งานที่แก้ข้อมูล: รับรุ่นล่าสุดก่อน แล้วเผยแพร่รุ่นใหม่หลังแก้
    * - `change` โยนข้อผิดพลาด → ย้อนข้อมูลกลับ ไม่เผยแพร่
-   * - เผยแพร่ไม่สำเร็จ → ย้อนข้อมูลกลับ แล้วโยน AppError('INTEGRATION') (ไม่มี instance ใดเห็นการเขียนนี้)
+   * - เผยแพร่ไม่สำเร็จ → ย้อนข้อมูลกลับ แล้วโยน AppError('INTEGRATION') — ข้อความ `failed` เมื่อไม่มี instance ใด
+   *   เห็นการเขียนนี้ หรือ `unconfirmed` เมื่อย้ายตัวชี้ไปแล้วแต่ยืนยันไม่ได้ (รุ่นนั้นอาจปรากฏภายหลัง)
    * - instance อื่นเผยแพร่ตัดหน้า → ย้อนกลับ รับรุ่นนั้น แล้วเรียก `change` ซ้ำบนข้อมูลล่าสุด
    */
   async write<T>(change: () => T | Promise<T>, options: SnapshotWriteOptions): Promise<T> {
@@ -240,7 +266,11 @@ export class SharedSnapshot {
           winner = await this.publish(after, attempt);
         } catch (error) {
           this.importAll(before);
-          throw new AppError('INTEGRATION', options.messages.failed, { cause: error });
+          const ambiguous = error instanceof SharedStateError && error.ambiguous;
+          if (ambiguous) this.emit('unconfirmed-write', { attempt, own: this.currentStamp() });
+          throw new AppError('INTEGRATION', ambiguous ? options.messages.unconfirmed : options.messages.failed, {
+            cause: error,
+          });
         }
         if (winner === null) return value;
 
@@ -308,6 +338,7 @@ export class SharedSnapshot {
       ...this.stats,
       confirmDelayed: this.blobs.stats.delayed,
       confirmFailed: this.blobs.stats.failed,
+      confirmUnverified: this.blobs.stats.unverified,
       slowestConfirmMs: this.blobs.stats.slowestConfirmMs,
     };
   }
@@ -430,14 +461,18 @@ export class SharedSnapshot {
     if (head && !isNewerPointer(seen, head)) {
       // ตัวชี้ที่อ่านได้เก่ากว่ารุ่นที่ถืออยู่: ไม่ถอยกลับ
       this.stats.staleReads += 1;
-      // รุ่นที่เป็นบรรพบุรุษของเรา = cache ยังกระจายค่าไม่ทั่ว (รอได้)
-      // รุ่นที่ไม่ใช่ = instance อื่นเผยแพร่พร้อมกันและมาถึงทีหลัง ต้องเขียนตัวชี้ซ้ำเพื่อให้ทุก instance ตรงกัน
-      const ancestor = head.lineage.includes(seen.version);
+      // ส่วนใหญ่คือการอ่านที่ยังได้ค่าเก่า ซึ่งหายเองภายในไม่กี่วินาที — เขียนตัวชี้ซ้ำเฉพาะเมื่อเป็นอย่างนี้ต่อเนื่องนานกว่านั้น
+      // (เช่น instance อื่นเผยแพร่พร้อมกันและมาถึงทีหลัง) เพราะการเขียนซ้ำเร็วเกินไปอาจทับรุ่นใหม่กว่าที่เรายังอ่านไม่เห็น
       if (this.behindSince === 0) {
         this.behindSince = startedAt;
-        this.emit('stale-pointer', { own: head.stamp, seen: seen.stamp, ancestor });
+        this.emit('stale-pointer', {
+          own: head.stamp,
+          seen: seen.stamp,
+          ancestor: head.lineage.includes(seen.version),
+        });
+      } else if (startedAt - this.behindSince >= this.timings.repairAfterMs) {
+        await this.repair(head, seen);
       }
-      if (!ancestor || startedAt - this.behindSince >= this.timings.repairAfterMs) await this.repair(head, seen);
       return 'stale';
     }
     if (this.dead?.version === seen.version) return 'unreadable';
@@ -502,6 +537,14 @@ export class SharedSnapshot {
 
   /** เขียนตัวชี้ของรุ่นที่ถืออยู่ซ้ำ เมื่อที่เก็บร่วมชี้ไปยังรุ่นที่เก่ากว่า */
   private async repair(head: BlobPointer, seen: BlobPointer): Promise<void> {
+    // อ่านซ้ำก่อนเขียน: ถ้าตอนนี้เห็นรุ่นของเราหรือรุ่นที่ใหม่กว่าแล้ว ไม่ต้องเขียนทับ (รุ่นใหม่กว่าจะถูกรับในรอบถัดไป)
+    const again = await this.blobs.head(SNAPSHOT_BLOB);
+    if (again !== null && (again.version === head.version || isNewerPointer(again, head))) {
+      this.observe(again);
+      this.behindSince = 0;
+      this.lastCheckedAt = 0;
+      return;
+    }
     try {
       await this.blobs.point(SNAPSHOT_BLOB, head);
       this.stats.repaired += 1;
@@ -533,7 +576,7 @@ export class SharedSnapshot {
       if (wait > 0) await delay(wait);
       rounds += 1;
       // แต่ละรอบเข้าคิวแยกกัน: คำขออื่นของ instance นี้ไม่ต้องรอตามไปด้วย
-      await this.exclusive(() => this.sync());
+      await this.exclusive(() => this.catchUp(required));
       if (this.currentStamp() >= required) {
         if (rounds > 1) {
           const waitedMs = Date.now() - startedAt;
@@ -550,13 +593,43 @@ export class SharedSnapshot {
     return false;
   }
 
+  /**
+   * ตามให้ทันรุ่นที่ต้องการ: อ่านตัวชี้ก่อน (ได้รุ่นล่าสุดถ้าอ่านได้ค่าใหม่) ถ้ายังไม่ถึง จึงรับรุ่นนั้นตรง ๆ
+   * จากบันทึกของรุ่น — เรียกภายใน exclusive เท่านั้น
+   */
+  private async catchUp(required: number): Promise<void> {
+    await this.pullOnce();
+    if (this.currentStamp() >= required) return;
+    if (await this.jump(required)) return;
+    // instance ใหม่ที่ยังไม่มีข้อมูล: ตรวจซ้ำตามกติกาของ instance ใหม่ ก่อนสรุปว่ายังไม่มีข้อมูล
+    if (this.isColdStart()) await this.sync();
+  }
+
+  /** รับรุ่นที่มี stamp ตามที่ระบุจากบันทึกของรุ่น — false เมื่อไม่มีบันทึก หรืออ่านเนื้อหาไม่ได้ */
+  private async jump(required: number): Promise<boolean> {
+    const pointer = await this.blobs.noted(SNAPSHOT_BLOB, stampNote(required));
+    if (pointer === null || pointer.stamp !== required) return false;
+    this.observe(pointer);
+    if (pointer.version === this.dead?.version) return false;
+    if (this.head && !isNewerPointer(pointer, this.head)) return false;
+    const payload = await this.blobs.read(SNAPSHOT_BLOB, pointer);
+    if (payload === null) {
+      this.noteUnreadable(pointer, Date.now());
+      return false;
+    }
+    this.stats.jumps += 1;
+    this.emit('jumped', { stamp: pointer.stamp, from: this.head?.stamp ?? null });
+    this.adopt(pointer, payload);
+    return true;
+  }
+
   /** ก่อนเขียน: ต้องถือรุ่นที่มีการเขียนล่าสุดของผู้ใช้แล้ว มิฉะนั้นการเขียนนี้จะทับการเขียนก่อนหน้า */
   private async ensureBase(options: SnapshotWriteOptions): Promise<void> {
     const required = this.requiredStamp(options.minStamp);
     if (required === undefined || this.currentStamp() >= required) return;
     const abandoned = this.abandoned;
     if (abandoned !== null && required <= abandoned.stamp) {
-      await this.exclusive(() => this.sync());
+      await this.exclusive(() => this.catchUp(required));
       if (this.currentStamp() >= required) return;
       if (Date.now() - abandoned.at < this.timings.writeBlockMs) {
         throw new AppError('INTEGRATION', options.messages.busy);
@@ -593,24 +666,33 @@ export class SharedSnapshot {
     const storedAt = Date.now();
 
     // ตรวจให้ใกล้กับการย้ายตัวชี้ที่สุด: มี instance อื่นเผยแพร่ตั้งแต่เรารับข้อมูลหรือไม่
-    const seen = base === null ? await this.blobs.head(SNAPSHOT_BLOB) : await this.headWithRetry();
-    if (seen !== null) {
-      this.observe(seen);
-      const usable = seen.version !== this.dead?.version;
-      if (usable && seen.version !== base?.version && isNewerPointer(seen, base)) return seen;
-    }
+    const newer = await this.findNewer(base);
+    if (newer !== null) return newer;
 
     const pointer: BlobPointer = {
       ...ref,
-      stamp: this.nextStamp(),
+      // รุ่นแรกของ instance ที่ไม่พบข้อมูลใด = ข้อมูลตั้งต้น: ใช้ stamp ต่ำสุด เพื่อไม่ให้ถูกมองว่าใหม่กว่า
+      // ข้อมูลที่ผู้ใช้เขียนไว้ ในกรณีที่ instance นี้เพียงอ่านตัวชี้ไม่เห็น
+      stamp: base === null ? SEED_STAMP : this.nextStamp(),
       lineage: base ? [base.version, ...base.lineage].slice(0, LINEAGE_LENGTH) : [],
     };
-    const confirmed = await this.blobs.point(SNAPSHOT_BLOB, pointer);
+    // instance ที่อ่านตัวชี้แล้วไม่พบ (instance แรกหลัง deploy) มักยังอ่านไม่พบต่ออีกหลายวินาทีทั้งที่เขียนแล้ว
+    // (instance อื่นอ่านเห็น) จึงยอมให้ตัวชี้ของ instance ที่ยังไม่เคยอ่านตัวชี้ได้ค่าใดเลย “ยังอ่านกลับไม่เห็น” ได้
+    // โดยมีหลักฐานอื่นว่าที่เก็บรับการเขียนอยู่: ชิ้นส่วนของรุ่นนี้เพิ่งถูกเขียนและอ่านกลับได้ และ (ยกเว้นข้อมูลตั้งต้น)
+    // บันทึกของรุ่นต้องอ่านกลับได้ด้วย
+    const { seen: confirmed, verified } = await this.blobs.point(SNAPSHOT_BLOB, pointer, { missingOk: true });
     this.observe(confirmed);
     // ตัวชี้ที่อ่านกลับมาเป็นของ instance อื่น: ถ้ารุ่นนั้นต่อยอดจากของเรา แปลว่าของเราเผยแพร่สำเร็จไปแล้ว
     // ถ้าไม่ใช่ แปลว่าเผยแพร่พร้อมกันและอีกฝ่ายชนะ
     if (confirmed.version !== pointer.version && !confirmed.lineage.includes(pointer.version)) return confirmed;
 
+    const notes = base === null ? null : await this.writeNotes(base, pointer);
+    if (!verified && notes !== null && !notes.stamp) {
+      // ไม่มีอะไรยืนยันว่า instance อื่นเข้าถึงรุ่นนี้ได้: ไม่รายงานว่าบันทึกสำเร็จ
+      throw new SharedStateError('neither the pointer nor the note of the new version could be read back', {
+        ambiguous: true,
+      });
+    }
     this.setHead(pointer);
     this.lastCheckedAt = Date.now();
     this.stats.publishes += 1;
@@ -621,8 +703,55 @@ export class SharedSnapshot {
       chunks: pointer.chunks,
       storeMs: storedAt - startedAt,
       totalMs: Date.now() - startedAt,
+      verified,
+      noted: notes === null || (notes.stamp && notes.successor),
     });
     return null;
+  }
+
+  /**
+   * รุ่นที่ใหม่กว่ารุ่นตั้งต้นของการเขียนนี้ ถ้ามี — ดูทั้งตัวชี้ (ซึ่งอาจยังอ่านได้ค่าเก่า)
+   * และบันทึก “รุ่นถัดจากรุ่นตั้งต้น” (คีย์ที่เขียนครั้งเดียว ซึ่ง instance นี้ยังไม่เคยอ่าน จึงอ่านเห็นทันที)
+   */
+  private async findNewer(base: BlobPointer | null): Promise<BlobPointer | null> {
+    const [seen, successor] = await Promise.all([
+      base === null ? this.blobs.head(SNAPSHOT_BLOB) : this.headWithRetry(),
+      base === null ? null : this.blobs.noted(SNAPSHOT_BLOB, successorNote(base.version)),
+    ]);
+    let newest: BlobPointer | null = null;
+    for (const candidate of [seen, successor]) {
+      if (candidate === null) continue;
+      this.observe(candidate);
+      if (candidate.version === this.dead?.version || candidate.version === base?.version) continue;
+      if (!isNewerPointer(candidate, base)) continue;
+      if (candidate === successor && !candidate.lineage.includes((base as BlobPointer).version)) continue;
+      if (newest === null || isNewerPointer(candidate, newest)) newest = candidate;
+    }
+    return newest;
+  }
+
+  /** เขียนบันทึกของรุ่นที่เพิ่งเผยแพร่ (ข้อมูลเสริม: เขียนไม่สำเร็จไม่ทำให้การเผยแพร่ล้มเหลว) */
+  private async writeNotes(
+    base: BlobPointer,
+    pointer: BlobPointer,
+  ): Promise<{ stamp: boolean; successor: boolean }> {
+    const [byStamp, afterBase] = await Promise.all([
+      this.blobs.note(SNAPSHOT_BLOB, stampNote(pointer.stamp), pointer),
+      this.blobs.note(SNAPSHOT_BLOB, successorNote(base.version), pointer),
+    ]);
+    const noted = { stamp: true, successor: true };
+    for (const [kind, seen] of [['stamp', byStamp], ['successor', afterBase]] as const) {
+      if (seen?.version === pointer.version) continue;
+      noted[kind] = false;
+      if (seen === null) {
+        this.stats.notesUnconfirmed += 1;
+        this.emit('note-unconfirmed', { kind, stamp: pointer.stamp });
+      } else {
+        // อีก instance เขียนบันทึกเดียวกันด้วยรุ่นของตน = เผยแพร่พร้อมกันโดยไม่เห็นกัน (จะปรากฏเป็น diverged ภายหลัง)
+        this.emit('note-conflict', { kind, own: pointer.stamp, other: seen.stamp });
+      }
+    }
+    return noted;
   }
 
   private async publishBulk(): Promise<void> {

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { expectNoHorizontalOverflow, loginAs, uniqueName } from './helpers';
+import { afterSaving, expectNoHorizontalOverflow, loginAs, uniqueName } from './helpers';
 
 // โดเมนสงวนสำหรับการทดสอบ (RFC 2606) — ไม่ใช่ URL ของโรงเรียน และไม่มีวัน resolve ได้จริง
 const TEST_URL = 'https://service.example.test/app';
@@ -48,8 +48,13 @@ test.describe('Academic Service Hub', () => {
     await expect(page.getByText('ไม่พบระบบที่ค้นหา')).toBeVisible();
     await page.getByRole('button', { name: 'แสดงทั้งหมด' }).click();
 
+    // การรันครั้งก่อนที่ล้มกลางทางอาจทิ้งดาวไว้ (ฐานข้อมูลใช้ร่วมกันทั้งชุดทดสอบ)
+    const starred = drive.getByRole('button', { name: /นำออกจากรายการโปรด: Google Drive/ });
+    if ((await starred.count()) > 0) await afterSaving(page, () => starred.click());
+
     // ติดดาวแล้วต้องอยู่หลังโหลดหน้าใหม่ และไปปรากฏในหน้ารายการโปรด
-    await drive.getByRole('button', { name: /เพิ่มในรายการโปรด: Google Drive/ }).click();
+    // (ดาวเปลี่ยนทันทีก่อนบันทึกเสร็จ จึงรอให้บันทึกเสร็จก่อนโหลดหน้าใหม่)
+    await afterSaving(page, () => drive.getByRole('button', { name: /เพิ่มในรายการโปรด: Google Drive/ }).click());
     await expect(drive.getByRole('button', { name: /นำออกจากรายการโปรด: Google Drive/ })).toBeVisible();
     await page.reload();
     await expect(
@@ -150,7 +155,8 @@ test.describe('Academic Service Hub', () => {
     await expect(announcement(`กำลังย้าย ${name}: ลำดับ ${before.length} จาก ${before.length}`)).toHaveCount(1);
     await page.keyboard.press('ArrowUp');
     await expect(announcement(`กำลังย้าย ${name}: ลำดับ ${before.length - 1} จาก ${before.length}`)).toHaveCount(1);
-    await page.keyboard.press('Space');
+    // ลำดับบนหน้าจอเปลี่ยนทันทีก่อนบันทึกเสร็จ จึงรอให้บันทึกเสร็จก่อนโหลดหน้าใหม่
+    await afterSaving(page, () => page.keyboard.press('Space'));
     await expect(announcement(`วาง ${name} ที่ลำดับ ${before.length - 1} จาก ${before.length} แล้ว`)).toHaveCount(1);
     await expect.poll(names).toEqual(moved);
     await page.reload();
@@ -165,7 +171,7 @@ test.describe('Academic Service Hub', () => {
     await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
     await page.mouse.down();
     await page.mouse.move(from.x + from.width / 2, target.y + target.height - 4, { steps: 12 });
-    await page.mouse.up();
+    await afterSaving(page, () => page.mouse.up());
     await expect.poll(names).toEqual(before);
     await page.reload();
     await expect.poll(names).toEqual(before);

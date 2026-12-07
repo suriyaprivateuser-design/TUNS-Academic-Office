@@ -3,14 +3,16 @@
  * บนที่เก็บร่วมที่เป็น cache (ไม่มีตัวล็อก และค่าที่เพิ่งเขียนอาจยังอ่านไม่เห็นทันที)
  */
 import { beforeEach, describe, expect, it } from 'vitest';
-import { SharedSnapshot, type SnapshotTimings } from '@/lib/storage/shared-snapshot';
-import { SharedBlobStore, type BlobPointer } from '@/lib/storage/shared-state';
+import { SEED_STAMP, SharedSnapshot, type SnapshotTimings } from '@/lib/storage/shared-snapshot';
+import { SharedBlobStore, type BlobPointer, type SharedStateChannel } from '@/lib/storage/shared-state';
 import {
   FAST_BLOB_OPTIONS,
   FAST_SNAPSHOT_TIMINGS,
   MemoryChannel,
   SNAPSHOT_POINTER_KEY,
+  StickyReadChannel,
   TEST_MESSAGES,
+  isVersionNote,
 } from '../fakes/shared-channel';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -19,10 +21,10 @@ describe('SharedSnapshot', () => {
   let channel: MemoryChannel;
 
   /** หนึ่ง instance ที่ถือรายการข้อความหนึ่งชุดเป็นข้อมูลของตัวเอง */
-  function node(timings: Partial<SnapshotTimings> = {}) {
+  function node(timings: Partial<SnapshotTimings> = {}, client: SharedStateChannel = channel) {
     const events: string[] = [];
     let items: string[] = [];
-    const blobs = new SharedBlobStore(channel, FAST_BLOB_OPTIONS);
+    const blobs = new SharedBlobStore(client, { ...FAST_BLOB_OPTIONS, onEvent: (event) => events.push(event) });
     const snapshot = new SharedSnapshot(blobs, {
       // ตรวจที่เก็บร่วมทุกครั้งที่อ่าน เพื่อให้การทดสอบไม่ขึ้นกับระยะเวลาระหว่างการตรวจ
       timings: { ...FAST_SNAPSHOT_TIMINGS, checkIntervalMs: 0, ...timings },
@@ -174,17 +176,82 @@ describe('SharedSnapshot', () => {
       expect(a.events).toContain('repaired');
     });
 
-    it('writes its pointer again at once when the older pointer is a concurrent publication', async () => {
+    it('waits just as long before it replaces an older pointer that is not one of its own versions', async () => {
       const a = node();
       await a.add('one');
+      await a.add('two');
       const own = pointer();
+      const concurrent = { ...own, version: 'concurrent', stamp: own.stamp - 1, lineage: [] };
 
-      channel.forcePointer('snapshot', { ...own, version: 'concurrent', stamp: own.stamp - 1, lineage: [] });
-      expect(await a.read()).toEqual(['one']);
+      // อาจเป็นการอ่านที่ยังได้ค่าเก่า: การเขียนทับทันทีอาจลบรุ่นใหม่กว่าที่ยังอ่านไม่เห็น
+      channel.forcePointer('snapshot', concurrent);
+      expect(await a.read()).toEqual(['one', 'two']);
+      expect(pointer()).toEqual(concurrent);
+
+      await sleep(80);
+      expect(await a.read()).toEqual(['one', 'two']);
       expect(pointer()).toEqual(own);
     });
 
-    it('waits on another instance until the last write of the user is visible', async () => {
+    it('does not write its pointer again when the store shows its version after all', async () => {
+      const a = node();
+      await a.add('one');
+      const first = pointer();
+      await a.add('two');
+      const second = pointer();
+
+      channel.forcePointer('snapshot', first);
+      expect(await a.read()).toEqual(['one', 'two']);
+      await sleep(80);
+      // การอ่านซ้ำก่อนเขียนเห็นรุ่นของตัวเองแล้ว (การอ่านก่อนหน้าได้ค่าเก่าเท่านั้น)
+      let reads = 0;
+      channel.beforeGet = (key) => {
+        if (key !== SNAPSHOT_POINTER_KEY) return;
+        reads += 1;
+        if (reads === 2) channel.forcePointer('snapshot', second);
+      };
+      const writesBefore = channel.publishedVersions('snapshot');
+      expect(await a.read()).toEqual(['one', 'two']);
+      expect(reads).toBe(2);
+      expect(channel.publishedVersions('snapshot')).toBe(writesBefore);
+      expect(a.events).not.toContain('repaired');
+    });
+
+    it('takes the last write of the user straight from its note while the pointer still shows the version before', async () => {
+      const a = node();
+      const b = node();
+      await a.add('one');
+      expect(await b.read()).toEqual(['one']);
+      const before = pointer();
+      await a.add('two');
+
+      // ผู้อ่านยังได้ตัวชี้ก่อนหน้า และจะได้อย่างนั้นต่อไป
+      channel.forcePointer('snapshot', before);
+      // ไม่มีเครื่องหมายการเขียน: ไม่มีอะไรบอกว่าข้อมูลที่ถืออยู่เก่า
+      expect(await b.read()).toEqual(['one']);
+      expect(await b.read(a.snapshot.stamp)).toEqual(['one', 'two']);
+      // ไม่ได้รอให้ตัวชี้เปลี่ยน
+      expect(b.snapshot.stats.jumps).toBe(1);
+      expect(b.events).not.toContain('waited');
+      expect(b.snapshot.stamp).toBe(a.snapshot.stamp);
+      // ไม่ได้แตะตัวชี้: รุ่นก่อนหน้าเป็นเพียงค่าที่ยังอ่านได้ ไม่ใช่สิ่งที่ต้องซ่อม
+      expect(pointer()).toEqual(before);
+    });
+
+    it('starts a new instance from the last write of the user even when it cannot read the pointer', async () => {
+      const a = node();
+      await a.add('one');
+      await a.add('two');
+      const mark = a.snapshot.stamp;
+
+      channel.forcePointer('snapshot', null);
+      const b = node();
+      expect(await b.read(mark)).toEqual(['one', 'two']);
+      expect(b.snapshot.stats.jumps).toBe(1);
+    });
+
+    it('waits for the pointer when the note of the version cannot be read', async () => {
+      const store = channel;
       const a = node();
       const b = node();
       await a.add('one');
@@ -193,13 +260,12 @@ describe('SharedSnapshot', () => {
       await a.add('two');
       const after = pointer();
 
-      // ผู้อ่านยังได้ตัวชี้ก่อนหน้าอีกชั่วครู่
-      channel.forcePointer('snapshot', before);
-      setTimeout(() => channel.forcePointer('snapshot', after), 25);
-      // ไม่มีเครื่องหมายการเขียน: ไม่มีอะไรบอกว่าข้อมูลที่ถืออยู่เก่า
-      expect(await b.read()).toEqual(['one']);
+      store.unreadable = isVersionNote;
+      store.forcePointer('snapshot', before);
+      setTimeout(() => store.forcePointer('snapshot', after), 25);
       expect(await b.read(a.snapshot.stamp)).toEqual(['one', 'two']);
       expect(b.events).toContain('waited');
+      expect(b.snapshot.stats.jumps).toBe(0);
       expect(b.snapshot.stats.gaveUp).toBe(0);
     });
 
@@ -211,6 +277,7 @@ describe('SharedSnapshot', () => {
       const before = pointer();
       await a.add('two');
       const after = pointer();
+      channel.unreadable = isVersionNote;
       channel.forcePointer('snapshot', before);
 
       const firstStartedAt = Date.now();
@@ -228,6 +295,24 @@ describe('SharedSnapshot', () => {
       expect(await b.read(a.snapshot.stamp)).toEqual(['one', 'two']);
     });
 
+    it('catches up from the note of the version, once it can be read, after it stopped waiting', async () => {
+      const a = node();
+      const b = node();
+      await a.add('one');
+      expect(await b.read()).toEqual(['one']);
+      const before = pointer();
+      await a.add('two');
+      channel.unreadable = isVersionNote;
+      channel.forcePointer('snapshot', before);
+      expect(await b.read(a.snapshot.stamp)).toEqual(['one']);
+      expect(b.snapshot.stats.gaveUp).toBe(1);
+
+      channel.unreadable = null;
+      await sleep(20);
+      expect(await b.read(a.snapshot.stamp)).toEqual(['one', 'two']);
+      expect(b.snapshot.stats.jumps).toBe(1);
+    });
+
     it('refuses to write on data that misses the last write of the user', async () => {
       const a = node();
       const b = node();
@@ -236,6 +321,7 @@ describe('SharedSnapshot', () => {
       const before = pointer();
       await a.add('two');
       const after = pointer();
+      channel.unreadable = isVersionNote;
       channel.forcePointer('snapshot', before);
 
       await expect(b.add('three', a.snapshot.stamp)).rejects.toMatchObject({ code: 'INTEGRATION', message: 'busy' });
@@ -255,6 +341,7 @@ describe('SharedSnapshot', () => {
       expect(await b.read()).toEqual(['one']);
       const before = pointer();
       await a.add('two');
+      channel.unreadable = isVersionNote;
       channel.forcePointer('snapshot', before);
 
       await expect(b.add('three', a.snapshot.stamp)).rejects.toMatchObject({ code: 'INTEGRATION' });
@@ -267,6 +354,39 @@ describe('SharedSnapshot', () => {
       expect(await a.read()).toEqual(['one', 'three']);
       expect(a.events).toContain('diverged');
       expect(a.snapshot.stats.diverged).toBe(1);
+    });
+
+    it('builds a write on the last write of the user while the pointer still shows the version before', async () => {
+      const a = node();
+      const b = node();
+      await a.add('one');
+      expect(await b.read()).toEqual(['one']);
+      const before = pointer();
+      await a.add('two');
+      channel.forcePointer('snapshot', before);
+
+      await b.add('three', a.snapshot.stamp);
+      expect(b.snapshot.stats.jumps).toBe(1);
+      for (const target of [a, b, node()]) expect(await target.read(b.snapshot.stamp)).toEqual(['one', 'two', 'three']);
+      expect(a.snapshot.stats.diverged).toBe(0);
+    });
+
+    it('learns from the note of its base that another instance has built on it, although the pointer does not show it', async () => {
+      const a = node();
+      const b = node();
+      await a.add('one');
+      expect(await b.read()).toEqual(['one']);
+      const before = pointer();
+      await a.add('two');
+      await a.add('three');
+      channel.forcePointer('snapshot', before);
+
+      // ผู้ใช้อีกคน (ไม่มีเครื่องหมายการเขียนของ a) เขียนบน instance ที่ยังเห็นรุ่นก่อนหน้า
+      await b.add('four');
+      expect(b.snapshot.stats.overtaken).toBe(2);
+      expect(b.items).toEqual(['one', 'two', 'three', 'four']);
+      for (const target of [a, node()]) expect(await target.read()).toEqual(['one', 'two', 'three', 'four']);
+      expect(a.snapshot.stats.diverged).toBe(0);
     });
 
     it('does not wait for a mark that cannot be a real write', async () => {
@@ -295,6 +415,155 @@ describe('SharedSnapshot', () => {
       expect(await b.read(a.snapshot.stamp)).toEqual(['one', 'two', 'three']);
       expect(await node().read()).toEqual(['one', 'two', 'three']);
       expect(a.snapshot.stats.overtaken + b.snapshot.stats.overtaken).toBe(0);
+    });
+  });
+
+  describe('the first version of an instance that found no data', () => {
+    it('has the lowest stamp, so that it never looks newer than what users wrote', async () => {
+      const a = node();
+      await a.add('seed');
+      expect(a.snapshot.stamp).toBe(SEED_STAMP);
+      await a.add('one');
+      const written = pointer();
+      expect(written.stamp).toBeGreaterThan(SEED_STAMP);
+
+      // instance ใหม่ที่อ่านตัวชี้ไม่เห็น เติมข้อมูลตั้งต้นของตัวเองแล้วเผยแพร่ทับ
+      channel.failReads = true;
+      const late = node({ coldStartAttempts: 1 });
+      await late.read();
+      channel.failReads = false;
+      channel.unreadable = (key) => key === SNAPSHOT_POINTER_KEY;
+      await late.add('other-seed');
+      channel.unreadable = null;
+      expect(pointer().stamp).toBe(SEED_STAMP);
+      expect(pointer().version).not.toBe(written.version);
+
+      // ข้อมูลของผู้ใช้ไม่ถูกแทนที่: instance เดิมไม่ถอยไปใช้ข้อมูลตั้งต้นนั้น และเขียนตัวชี้ของตนกลับเมื่อเป็นอย่างนี้ต่อเนื่อง
+      expect(await a.read()).toEqual(['seed', 'one']);
+      await sleep(80);
+      expect(await a.read()).toEqual(['seed', 'one']);
+      expect(pointer()).toEqual(written);
+      expect(await late.read()).toEqual(['seed', 'one']);
+      expect(a.snapshot.stats.diverged + late.snapshot.stats.diverged).toBe(0);
+    });
+
+    it('settles on one of two first versions published at the same time', async () => {
+      const a = node({ coldStartAttempts: 1 });
+      const b = node({ coldStartAttempts: 1 });
+      // ต่างฝ่ายต่างไม่เห็นตัวชี้ของอีกฝ่ายตอนเผยแพร่
+      channel.unreadable = (key) => key === SNAPSHOT_POINTER_KEY;
+      await a.add('seed-a');
+      await b.add('seed-b');
+      channel.unreadable = null;
+
+      await a.read();
+      await b.read();
+      await sleep(80);
+      await a.read();
+      await b.read();
+      await a.read();
+      expect(a.items).toEqual(b.items);
+      expect(a.snapshot.stamp).toBe(SEED_STAMP);
+    });
+  });
+
+  describe('a cache client that remembers what it read for a while', () => {
+    const STICK_MS = 60;
+    const sticky = (timings: Partial<SnapshotTimings> = {}) => node(timings, new StickyReadChannel(channel, STICK_MS));
+
+    it('publishes, and keeps writing, on the first instance although it cannot read its own pointer back yet', async () => {
+      // instance แรกอ่านตัวชี้แล้วไม่พบ และยังอ่านไม่พบต่อไปตลอดการทดสอบนี้ แม้เพิ่งเขียนเอง
+      const forgetful = (timings: Partial<SnapshotTimings> = {}) =>
+        node(timings, new StickyReadChannel(channel, 60_000));
+      const a = forgetful();
+      await a.add('seed');
+      expect(a.events).toContain('confirm-unverified');
+      expect(a.snapshot.blobs.stats.unverified).toBe(1);
+      expect(a.snapshot.blobs.stats.failed).toBe(0);
+
+      // instance อื่นที่ยังไม่เคยอ่านตัวชี้ เห็นรุ่นนั้นทันที
+      const b = forgetful();
+      expect(await b.read()).toEqual(['seed']);
+
+      // การเขียนของผู้ใช้บน instance แรกสำเร็จ และ instance อื่นเห็นผ่านบันทึกของรุ่น
+      await a.add('one');
+      expect(a.snapshot.blobs.stats.unverified).toBe(2);
+      expect(a.snapshot.blobs.stats.failed).toBe(0);
+      expect(await b.read(a.snapshot.stamp)).toEqual(['seed', 'one']);
+      // instance ที่เพิ่งเริ่มก็เห็นข้อมูลล่าสุดจากตัวชี้
+      expect(await forgetful().read()).toEqual(['seed', 'one']);
+    });
+
+    it('does not report a write as saved when neither its pointer nor its note can be read back', async () => {
+      // instance ที่ไม่เคยอ่านตัวชี้ได้เลย
+      const pointerOnly = (key: string) => key === SNAPSHOT_POINTER_KEY;
+      channel.unreadable = pointerOnly;
+      const a = node({ coldStartAttempts: 1 });
+      await a.add('seed');
+      expect(a.snapshot.blobs.stats.unverified).toBe(1);
+
+      // บันทึกของรุ่นเขียนไม่ติด: ไม่มีอะไรยืนยันว่า instance อื่นเข้าถึงรุ่นนี้ได้
+      // แต่ตัวชี้อาจถูกเขียนไปแล้ว จึงต้องบอกผู้ใช้ว่า “ยืนยันไม่ได้” ไม่ใช่ “ยังไม่ได้บันทึก”
+      channel.dropKeys = isVersionNote;
+      await expect(a.add('one')).rejects.toMatchObject({ code: 'INTEGRATION', message: 'unconfirmed' });
+      expect(a.items).toEqual(['seed']);
+      expect(a.events).toContain('unconfirmed-write');
+
+      // เมื่อบันทึกของรุ่นเขียนได้ การเขียนสำเร็จ และ instance อื่นเห็นผ่านบันทึกนั้น
+      channel.dropKeys = null;
+      await a.add('one');
+      expect(a.items).toEqual(['seed', 'one']);
+      const b = node({ coldStartAttempts: 1 });
+      expect(await b.read(a.snapshot.stamp)).toEqual(['seed', 'one']);
+    });
+
+    it('shows a write to the next request of the user on an instance that still remembers the pointer from before', async () => {
+      const a = sticky();
+      const b = sticky();
+      await a.add('seed');
+      expect(await b.read()).toEqual(['seed']);
+      await a.add('one');
+
+      expect(await b.read(a.snapshot.stamp)).toEqual(['seed', 'one']);
+      // ไม่ได้รอให้ค่าที่จำไว้หมดอายุ
+      expect(b.snapshot.stats.jumps).toBe(1);
+      expect(b.events).not.toContain('waited');
+      expect(b.snapshot.stats.gaveUp).toBe(0);
+    });
+
+    it('keeps the writes of two users who write one after the other on instances that do not see each other yet', async () => {
+      const a = sticky();
+      const b = sticky();
+      await a.add('seed');
+      expect(await b.read()).toEqual(['seed']);
+      await a.add('from-a');
+      // b ยังจำตัวชี้ก่อนหน้าอยู่ และผู้ใช้คนที่สองไม่มีเครื่องหมายการเขียนของคนแรก
+      await b.add('from-b');
+      expect(b.items).toEqual(['seed', 'from-a', 'from-b']);
+      expect(b.snapshot.stats.overtaken).toBe(1);
+
+      await sleep(STICK_MS + 10);
+      for (const target of [a, b, sticky()]) expect(await target.read()).toEqual(['seed', 'from-a', 'from-b']);
+      expect(a.snapshot.stats.diverged + b.snapshot.stats.diverged).toBe(0);
+    });
+
+    it('carries a chain of writes of one user across instances without waiting', async () => {
+      const nodes = [sticky(), sticky(), sticky()];
+      let mark: number | undefined;
+      const expected: string[] = [];
+      for (let step = 0; step < 9; step += 1) {
+        const target = nodes[step % nodes.length] as ReturnType<typeof node>;
+        await target.add(`step-${step}`, mark);
+        mark = target.snapshot.stamp;
+        expected.push(`step-${step}`);
+        const reader = nodes[(step + 1) % nodes.length] as ReturnType<typeof node>;
+        expect(await reader.read(mark)).toEqual(expected);
+      }
+      for (const target of nodes) {
+        expect(target.snapshot.stats.waits).toBe(0);
+        expect(target.snapshot.stats.gaveUp).toBe(0);
+        expect(target.snapshot.stats.diverged).toBe(0);
+      }
     });
   });
 
